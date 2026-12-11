@@ -9,7 +9,7 @@ import (
 	"github.com/yarlson/pin"
 )
 
-const prefixWidth = len("Foreign Keys")
+const prefixWidth = len("Foreign Tables")
 
 type Spinner struct {
 	pin       *pin.Pin

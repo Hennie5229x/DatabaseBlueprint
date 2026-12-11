@@ -5,6 +5,7 @@ import (
 	"blueprint/cli/spinner"
 	"blueprint/connections"
 	"blueprint/database"
+	discoveypostgresql "blueprint/database/discovery/PostgreSQL"
 	discoverysqlserver "blueprint/database/discovery/SQLServer"
 	"blueprint/models"
 	"bufio"
@@ -87,14 +88,8 @@ func Script(input models.CommandInput) {
 	switch conn.Type {
 	case models.SqlServer:
 		Script_SQLServer(db, conn.Database, dataOnly, schemaOnly)
-		/*
-			case models.MySql:
-				Script_MySQL()
-			case models.PostgreSql:
-				Script_PostgreSql()
-			case models.SQLite:
-				Script_SQLite()
-		*/
+	case models.PostgreSql:
+		Script_PostgreSql(db, directory, dataOnly, schemaOnly)
 	}
 
 	fmt.Printf("\nTotal time: %.2fs\n", time.Since(startTime).Seconds())
@@ -124,8 +119,10 @@ func Script_SQLServer(db *gorm.DB, databaseName string, dataOnly bool, schemaOnl
 func Script_MySQL() {
 
 }
-func Script_PostgreSql() {
-
+func Script_PostgreSql(db *gorm.DB, directory string, dataOnly bool, schemaOnly bool) {
+	if err := discoveypostgresql.ExportWithOptions(db, directory, dataOnly, schemaOnly); err != nil {
+		panic(err)
+	}
 }
 func Script_SQLite() {
 

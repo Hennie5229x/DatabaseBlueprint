@@ -12,6 +12,8 @@ func Connect(conn models.Connection) (*gorm.DB, error) {
 
 	case models.SqlServer:
 		return SQLServerConnect(conn)
+	case models.PostgreSql:
+		return PostgreSQLConnect(conn)
 
 	default:
 		return nil, fmt.Errorf("unsupported database type: %s", conn.Type)

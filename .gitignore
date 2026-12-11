@@ -2,3 +2,17 @@ blue
 config.json
 Output/
 output/
+TODO.md
+
+# Connection Names
+FX3/*
+Geld/*
+AdventureWorks/*
+AutoVideo/*
+GX/*
+Test-Source/*
+Test-Target/*
+servsync/*
+
+Migrations/*
+POSTGRES_TODO.md

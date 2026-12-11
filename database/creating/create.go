@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -42,10 +43,80 @@ func Create(input models.CommandInput) {
 		if err := createSQLServer(*conn, directory); err != nil {
 			panic(err)
 		}
+	case models.PostgreSql:
+		if err := createPostgreSQL(*conn, directory); err != nil {
+			panic(err)
+		}
 	default:
 		fmt.Printf("Create is not supported for %s\n", conn.Type)
 		return
 	}
+}
+
+func createPostgreSQL(conn models.Connection, directory string) error {
+	adminDB, err := database.PostgreSQLConnectToDatabase(conn, "postgres")
+	if err != nil {
+		return err
+	}
+	exists, err := database.PostgreSQLDatabaseExists(adminDB, conn.Database)
+	if err != nil {
+		return err
+	}
+	if exists {
+		if !scripting.AskYesNo(fmt.Sprintf("Database %s already exists. Overwrite it?", conn.Database), false) {
+			return nil
+		}
+		if err := database.PostgreSQLDropDatabase(adminDB, conn.Database); err != nil {
+			return err
+		}
+	}
+	metadata, err := loadPostgreSQLDatabaseMetadata(directory)
+	if err != nil {
+		return err
+	}
+	if err := database.PostgreSQLCreateDatabase(adminDB, conn.Database, metadata); err != nil {
+		return err
+	}
+	targetDB, err := database.PostgreSQLConnectToDatabase(conn, conn.Database)
+	if err != nil {
+		return err
+	}
+	if _, err := executeRunOrder(targetDB, directory); err != nil {
+		return err
+	}
+	if err := executePostgreSQLSequenceOwnership(targetDB, directory); err != nil {
+		return err
+	}
+	if _, err := executePostgreSQLTableData(targetDB, directory); err != nil {
+		return err
+	}
+	if err := executePostgreSQLSequenceStates(targetDB, directory); err != nil {
+		return err
+	}
+	if _, err := executeForeignKeys(targetDB, directory); err != nil {
+		return err
+	}
+	if err := executePostgreSQLIndexes(targetDB, directory); err != nil {
+		return err
+	}
+	fmt.Printf("PostgreSQL database %s created and exported schema objects and table data restored.\n", conn.Database)
+	return nil
+}
+
+func loadPostgreSQLDatabaseMetadata(directory string) (database.PostgreSQLDatabaseMetadata, error) {
+	path := filepath.Join(directory, "Database.json")
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return database.PostgreSQLDatabaseMetadata{}, nil
+		}
+		return database.PostgreSQLDatabaseMetadata{}, err
+	}
+	var metadata database.PostgreSQLDatabaseMetadata
+	if err := json.Unmarshal(contents, &metadata); err != nil {
+		return database.PostgreSQLDatabaseMetadata{}, err
+	}
+	return metadata, nil
 }
 
 func createSQLServer(conn models.Connection, directory string) error {
@@ -134,7 +205,8 @@ func executeRunOrder(db *gorm.DB, directory string) (int, error) {
 
 	schemaItems := make(sqlservermodels.RunOrderFile, 0, len(runOrder))
 	for _, item := range runOrder {
-		if !strings.HasPrefix(filepath.ToSlash(item.File), "ForeignKeys/") {
+		file := filepath.ToSlash(item.File)
+		if !strings.HasPrefix(file, "ForeignKeys/") && !strings.HasPrefix(file, "Indexes/") && !strings.HasPrefix(file, "SequenceOwnership/") {
 			schemaItems = append(schemaItems, item)
 		}
 	}
@@ -164,6 +236,136 @@ func executeRunOrder(db *gorm.DB, directory string) (int, error) {
 	schemaSpinner.Stop(fmt.Sprintf("%d objects created", len(schemaItems)))
 
 	return len(schemaItems), nil
+}
+
+func executePostgreSQLIndexes(db *gorm.DB, directory string) error {
+	indexFiles, err := sqlFilesRecursive(filepath.Join(directory, "Indexes"))
+	if err != nil {
+		return err
+	}
+	for _, indexFile := range indexFiles {
+		contents, err := os.ReadFile(indexFile)
+		if err != nil {
+			return err
+		}
+		if err := db.Exec(string(contents)).Error; err != nil {
+			relativePath, _ := filepath.Rel(directory, indexFile)
+			return fmt.Errorf("execute %s: %w", filepath.ToSlash(relativePath), err)
+		}
+	}
+	return nil
+}
+
+func executePostgreSQLSequenceOwnership(db *gorm.DB, directory string) error {
+	tableFiles, err := sqlFilesRecursive(filepath.Join(directory, "Tables"))
+	if err != nil || len(tableFiles) == 0 {
+		return err
+	}
+	contents, err := os.ReadFile(filepath.Join(directory, "RunOrder.json"))
+	if err != nil {
+		return err
+	}
+	var runOrder sqlservermodels.RunOrderFile
+	if err := json.Unmarshal(contents, &runOrder); err != nil {
+		return err
+	}
+	for _, item := range runOrder {
+		if !strings.HasPrefix(filepath.ToSlash(item.File), "SequenceOwnership/") {
+			continue
+		}
+		fileContents, err := os.ReadFile(filepath.Join(directory, item.File))
+		if err != nil {
+			return err
+		}
+		if err := db.Exec(string(fileContents)).Error; err != nil {
+			return fmt.Errorf("execute %s: %w", item.File, err)
+		}
+	}
+	return nil
+}
+
+func executePostgreSQLTableData(db *gorm.DB, directory string) (int, error) {
+	type tableRef struct {
+		SchemaPath string `json:"schema_path"`
+		NamePath   string `json:"name_path"`
+	}
+	var manifest struct {
+		Tables           []tableRef `json:"tables"`
+		DeferConstraints bool       `json:"defer_constraints"`
+	}
+	manifestPath := filepath.Join(directory, "DataOrder.json")
+	contents, err := os.ReadFile(manifestPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	if err := json.Unmarshal(contents, &manifest); err != nil {
+		return 0, err
+	}
+	count := 0
+	dataPath := filepath.Join(directory, "TableData")
+	err = db.Transaction(func(tx *gorm.DB) error {
+		if manifest.DeferConstraints {
+			if err := tx.Exec("SET CONSTRAINTS ALL DEFERRED").Error; err != nil {
+				return err
+			}
+		}
+		for _, table := range manifest.Tables {
+			dir := filepath.Join(dataPath, table.SchemaPath, table.NamePath)
+			files, err := sqlFilesRecursive(dir)
+			if err != nil {
+				return err
+			}
+			for _, file := range files {
+				sql, err := os.ReadFile(file)
+				if err != nil {
+					return err
+				}
+				if err := tx.Exec(string(sql)).Error; err != nil {
+					relative, _ := filepath.Rel(directory, file)
+					return fmt.Errorf("execute %s: %w", filepath.ToSlash(relative), err)
+				}
+				count++
+			}
+		}
+		return nil
+	})
+	return count, err
+}
+
+func executePostgreSQLSequenceStates(db *gorm.DB, directory string) error {
+	path := filepath.Join(directory, "SequenceStates.json")
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var states []struct {
+		SchemaName string `json:"schema_name"`
+		Name       string `json:"name"`
+		LastValue  string `json:"last_value"`
+		IsCalled   bool   `json:"is_called"`
+	}
+	if err := json.Unmarshal(contents, &states); err != nil {
+		return err
+	}
+	for _, state := range states {
+		lastValue, err := strconv.ParseInt(state.LastValue, 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid saved sequence value for %s.%s: %w", state.SchemaName, state.Name, err)
+		}
+		qualified := database.QuotePostgreSQLIdentifier(state.SchemaName) + "." + database.QuotePostgreSQLIdentifier(state.Name)
+		regclass := database.QuotePostgreSQLLiteral(qualified) + "::regclass"
+		query := "SELECT pg_catalog.setval(" + regclass + ", " + strconv.FormatInt(lastValue, 10) + ", " + fmt.Sprintf("%t", state.IsCalled) + ")"
+		if err := db.Exec(query).Error; err != nil {
+			return fmt.Errorf("restore sequence state for %s.%s: %w", state.SchemaName, state.Name, err)
+		}
+	}
+	return nil
 }
 
 func executeForeignKeys(db *gorm.DB, directory string) (int, error) {
