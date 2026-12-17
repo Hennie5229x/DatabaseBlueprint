@@ -5,40 +5,40 @@ type Schema struct {
 }
 
 type Type struct {
-	OID                 uint32
+	OID                 uint32 `gorm:"column:oid"`
 	SchemaName          string
 	Name                string
 	Kind                string
 	BaseType            string
-	BaseTypeOID         uint32
+	BaseTypeOID         uint32 `gorm:"column:base_type_oid"`
 	NotNull             bool
 	DefaultExpression   string
 	DomainChecks        string
 	RangeSubtype        string
-	RangeSubtypeOID     uint32
+	RangeSubtypeOID     uint32 `gorm:"column:range_subtype_oid"`
 	SubtypeOpclass      string
 	RangeCollation      string
 	CanonicalFunction   string
 	SubtypeDiffFunction string
 	MultirangeName      string
-	EnumLabels          []string
-	Attributes          []CompositeAttribute
+	EnumLabels          []string             `gorm:"-"`
+	Attributes          []CompositeAttribute `gorm:"-"`
 }
 
 type CompositeAttribute struct {
 	Name      string
 	DataType  string
 	Collation string
-	TypeOID   uint32
+	TypeOID   uint32 `gorm:"column:type_oid"`
 }
 
 type TypeDependency struct {
-	TypeOID      uint32
-	DependsOnOID uint32
+	TypeOID      uint32 `gorm:"column:type_oid"`
+	DependsOnOID uint32 `gorm:"column:depends_on_oid"`
 }
 
 type Table struct {
-	OID          uint32
+	OID          uint32 `gorm:"column:oid"`
 	SchemaName   string
 	Name         string
 	Comment      string
@@ -47,7 +47,7 @@ type Table struct {
 }
 
 type Partition struct {
-	OID          uint32
+	OID          uint32 `gorm:"column:oid"`
 	SchemaName   string
 	Name         string
 	ParentSchema string
@@ -58,7 +58,7 @@ type Partition struct {
 }
 
 type ForeignTable struct {
-	OID        uint32
+	OID        uint32 `gorm:"column:oid"`
 	SchemaName string
 	Name       string
 	ServerName string
@@ -67,7 +67,7 @@ type ForeignTable struct {
 }
 
 type Column struct {
-	TableOID          uint32
+	TableOID          uint32 `gorm:"column:table_oid"`
 	SchemaName        string
 	TableName         string
 	Ordinal           int
@@ -90,7 +90,7 @@ type Column struct {
 }
 
 type TableConstraint struct {
-	TableOID       uint32
+	TableOID       uint32 `gorm:"column:table_oid"`
 	SchemaName     string
 	TableName      string
 	Name           string
@@ -100,7 +100,7 @@ type TableConstraint struct {
 }
 
 type Index struct {
-	OID             uint32
+	OID             uint32 `gorm:"column:oid"`
 	SchemaName      string
 	TableName       string
 	Name            string
@@ -115,7 +115,7 @@ type Index struct {
 }
 
 type Routine struct {
-	OID                  uint32
+	OID                  uint32 `gorm:"column:oid"`
 	SchemaName           string
 	Name                 string
 	IdentityArguments    string
@@ -127,12 +127,12 @@ type Routine struct {
 }
 
 type RoutineDependency struct {
-	RoutineOID   uint32
-	DependsOnOID uint32
+	RoutineOID   uint32 `gorm:"column:routine_oid"`
+	DependsOnOID uint32 `gorm:"column:depends_on_oid"`
 }
 
 type View struct {
-	OID            uint32
+	OID            uint32 `gorm:"column:oid"`
 	SchemaName     string
 	Name           string
 	Kind           string
@@ -146,12 +146,12 @@ type View struct {
 }
 
 type ViewDependency struct {
-	ViewOID      uint32
-	DependsOnOID uint32
+	ViewOID      uint32 `gorm:"column:view_oid"`
+	DependsOnOID uint32 `gorm:"column:depends_on_oid"`
 }
 
 type Trigger struct {
-	OID        uint32
+	OID        uint32 `gorm:"column:oid"`
 	SchemaName string
 	TableName  string
 	TableKind  string

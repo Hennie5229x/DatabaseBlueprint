@@ -75,19 +75,26 @@ func exportTableData(db *gorm.DB, directory string) error {
 	}
 	if err := writeWithProgress("Table Data", "table data", order, func(table models.Table) string { return table.SchemaName + "." + table.Name }, func(table models.Table) error {
 		const batchSize = 500
-		for offset, batch := 0, 1; ; offset, batch = offset+batchSize, batch+1 {
-			statements, err := queries.TableDataStatements(db, table.SchemaName, table.Name, offset, batchSize)
+		usedNames := make(map[string]bool)
+		for offset := 0; ; offset += batchSize {
+			rows, err := queries.TableDataStatements(db, table.SchemaName, table.Name, offset, batchSize)
 			if err != nil {
 				return fmt.Errorf("read rows from %s.%s: %w", table.SchemaName, table.Name, err)
 			}
-			if len(statements) == 0 {
+			if len(rows) == 0 {
 				break
 			}
-			file := filepath.Join(directory, "TableData", fileComponent(table.SchemaName), fileComponent(table.Name), fmt.Sprintf("%06d.sql", batch))
-			if err := writeSQL(file, strings.Join(statements, "\n")); err != nil {
-				return err
+			for index, row := range rows {
+				name, err := tableDataFileName(row.KeyValues, offset+index+1, usedNames)
+				if err != nil {
+					return fmt.Errorf("name row in %s.%s: %w", table.SchemaName, table.Name, err)
+				}
+				file := filepath.Join(directory, "TableData", fileComponent(table.SchemaName), fileComponent(table.Name), name+".sql")
+				if err := writeSQL(file, row.Statement); err != nil {
+					return err
+				}
 			}
-			if len(statements) < batchSize {
+			if len(rows) < batchSize {
 				break
 			}
 		}
@@ -99,6 +106,37 @@ func exportTableData(db *gorm.DB, directory string) error {
 		Tables           []dataTableRef `json:"tables"`
 		DeferConstraints bool           `json:"defer_constraints"`
 	}{dataTableRefs(order), deferConstraints})
+}
+
+func tableDataFileName(keyValues string, rowNumber int, used map[string]bool) (string, error) {
+	name := fmt.Sprintf("%d", rowNumber)
+	if keyValues != "" {
+		var values []string
+		if err := json.Unmarshal([]byte(keyValues), &values); err != nil {
+			return "", err
+		}
+		parts := make([]string, 0, len(values))
+		for _, value := range values {
+			part := fileComponent(value)
+			if part == "" {
+				part = "_"
+			}
+			parts = append(parts, part)
+		}
+		if len(parts) > 0 {
+			name = strings.Join(parts, "-")
+		}
+	}
+	// Composite keys can produce the same joined name, and text keys can exceed filesystem limits.
+	if used[name] || len(name) > 180 {
+		hash := sha256.Sum256([]byte(keyValues))
+		if len(name) > 160 {
+			name = name[:160]
+		}
+		name += "-" + hex.EncodeToString(hash[:8])
+	}
+	used[name] = true
+	return name, nil
 }
 
 type dataTableRef struct {
@@ -285,11 +323,22 @@ func exportDatabase(db *gorm.DB, directory string) error {
 		return fmt.Errorf("discover PostgreSQL triggers: %w", err)
 	}
 	columnsByTable := make(map[uint32][]models.Column)
+	for _, table := range tables {
+		if table.OID == 0 {
+			return fmt.Errorf("missing PostgreSQL OID for table %s.%s", table.SchemaName, table.Name)
+		}
+	}
 	for _, column := range columns {
+		if column.TableOID == 0 {
+			return fmt.Errorf("missing PostgreSQL table OID for column %s.%s.%s", column.SchemaName, column.TableName, column.Name)
+		}
 		columnsByTable[column.TableOID] = append(columnsByTable[column.TableOID], column)
 	}
 	constraintsByTable := make(map[uint32][]models.TableConstraint)
 	for _, constraint := range constraints {
+		if constraint.TableOID == 0 {
+			return fmt.Errorf("missing PostgreSQL table OID for constraint %s.%s.%s", constraint.SchemaName, constraint.TableName, constraint.Name)
+		}
 		constraintsByTable[constraint.TableOID] = append(constraintsByTable[constraint.TableOID], constraint)
 	}
 

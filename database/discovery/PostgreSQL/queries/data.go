@@ -6,7 +6,12 @@ import (
 	"strings"
 )
 
-func TableDataStatements(db *gorm.DB, schema, table string, offset, limit int) ([]string, error) {
+type TableDataRow struct {
+	Statement string
+	KeyValues string
+}
+
+func TableDataStatements(db *gorm.DB, schema, table string, offset, limit int) ([]TableDataRow, error) {
 	var columns []struct {
 		Name      string
 		Type      string
@@ -19,6 +24,15 @@ func TableDataStatements(db *gorm.DB, schema, table string, offset, limit int) (
 	if err != nil {
 		return nil, err
 	}
+	var primaryKeys []string
+	if err := db.Raw(`SELECT a.attname FROM pg_index i
+		JOIN pg_class c ON c.oid = i.indrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+		CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ordinal)
+		JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
+		WHERE n.nspname = ? AND c.relname = ? AND i.indisprimary AND k.ordinal <= i.indnkeyatts
+		ORDER BY k.ordinal`, schema, table).Scan(&primaryKeys).Error; err != nil {
+		return nil, err
+	}
 	insertColumns, valueExpressions := make([]string, 0, len(columns)), make([]string, 0, len(columns))
 	identity := false
 	for _, column := range columns {
@@ -26,7 +40,7 @@ func TableDataStatements(db *gorm.DB, schema, table string, offset, limit int) (
 			continue
 		}
 		insertColumns = append(insertColumns, database.QuotePostgreSQLIdentifier(column.Name))
-		valueExpressions = append(valueExpressions, "format('%L::"+strings.ReplaceAll(column.Type, "'", "''")+"', src."+database.QuotePostgreSQLIdentifier(column.Name)+")")
+		valueExpressions = append(valueExpressions, "format('%L', src."+database.QuotePostgreSQLIdentifier(column.Name)+") || "+database.QuotePostgreSQLLiteral("::"+column.Type))
 		identity = identity || column.Identity == "a"
 	}
 	if len(insertColumns) == 0 {
@@ -38,8 +52,17 @@ func TableDataStatements(db *gorm.DB, schema, table string, offset, limit int) (
 		identityClause = "OVERRIDING SYSTEM VALUE "
 	}
 	qualified := database.QuotePostgreSQLIdentifier(schema) + "." + database.QuotePostgreSQLIdentifier(table)
-	query := "SELECT 'INSERT INTO ' || " + database.QuotePostgreSQLLiteral(qualified) + " || ' (" + strings.Join(insertColumns, ", ") + ") " + identityClause + "VALUES (' || " + values + " || ');' FROM " + qualified + " AS src ORDER BY tableoid, ctid OFFSET ? LIMIT ?"
-	var statements []string
+	prefix := "INSERT INTO " + qualified + " (" + strings.Join(insertColumns, ", ") + ") " + identityClause + "VALUES ("
+	keyExpression := "''"
+	if len(primaryKeys) > 0 {
+		parts := make([]string, 0, len(primaryKeys))
+		for _, key := range primaryKeys {
+			parts = append(parts, "src."+database.QuotePostgreSQLIdentifier(key)+"::text")
+		}
+		keyExpression = "json_build_array(" + strings.Join(parts, ", ") + ")::text"
+	}
+	query := "SELECT " + database.QuotePostgreSQLLiteral(prefix) + " || " + values + " || ');' AS statement, " + keyExpression + " AS key_values FROM " + qualified + " AS src ORDER BY tableoid, ctid OFFSET ? LIMIT ?"
+	var statements []TableDataRow
 	err = db.Raw(query, offset, limit).Scan(&statements).Error
 	return statements, err
 }
