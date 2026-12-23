@@ -16,7 +16,10 @@ func FindConnectionById(config *models.ConnectionsFile, id string) *models.Conne
 }
 
 func FindConnectionByName(Name string) (string, *models.Connection) {
-	config, _ := LoadConnections()
+	config, err := LoadConnections()
+	if err != nil {
+		return "", nil
+	}
 
 	for i := range config.Connections {
 		if strings.EqualFold(config.Connections[i].Name, Name) { // Case insensitive match

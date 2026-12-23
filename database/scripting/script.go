@@ -4,7 +4,6 @@ import (
 	"blueprint/appinfo"
 	"blueprint/cli/spinner"
 	"blueprint/connections"
-	"blueprint/database"
 	discoveypostgresql "blueprint/database/discovery/PostgreSQL"
 	discoverysqlserver "blueprint/database/discovery/SQLServer"
 	"blueprint/models"
@@ -19,7 +18,7 @@ import (
 
 var directory string = appinfo.ScriptDirectory
 
-func Script(input models.CommandInput) {
+func Script(input models.CommandInput) error {
 
 	var Argument string = ""
 	if len(input.Arguments) > 0 {
@@ -36,14 +35,13 @@ func Script(input models.CommandInput) {
 	passwordOveride := input.StringFlags["password"]
 
 	if dataOnly && schemaOnly {
-		fmt.Println("Cannot use --data-only and --schema-only together")
-		return
+		return fmt.Errorf("cannot use --data-only and --schema-only together")
 	}
 
 	// Get Connection
 	id, conn := connections.GetConnection(Argument)
 	if id == "" || conn == nil {
-		return
+		return fmt.Errorf("connection not found")
 	}
 	directory = conn.Name
 
@@ -70,18 +68,21 @@ func Script(input models.CommandInput) {
 	var yn bool = AskYesNo(fmt.Sprintf("%s\nDo you want to script %s?", connectionDetails, Argument), false)
 
 	if !yn {
-		return
+		return nil
+	}
+
+	db, err := connections.Connect(*conn)
+	if err != nil {
+		return err
 	}
 
 	startTime := time.Now()
 	cleanupSpinner := spinner.New("Cleanup", "Deleting previous scripts")
 	if err := clearScriptDirectory(directory); err != nil {
 		cleanupSpinner.Stop("Failed")
-		panic(err)
+		return err
 	}
 	cleanupSpinner.Stop("Directory cleared")
-
-	db, _ := database.Connect(*conn)
 
 	fmt.Printf("----- %s -----\n", Argument)
 
@@ -93,6 +94,7 @@ func Script(input models.CommandInput) {
 	}
 
 	fmt.Printf("\nTotal time: %.2fs\n", time.Since(startTime).Seconds())
+	return nil
 }
 
 func Script_SQLServer(db *gorm.DB, databaseName string, dataOnly bool, schemaOnly bool) {

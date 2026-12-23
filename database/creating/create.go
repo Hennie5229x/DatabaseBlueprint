@@ -19,7 +19,7 @@ import (
 	"gorm.io/gorm"
 )
 
-func Create(input models.CommandInput) {
+func Create(input models.CommandInput) error {
 	argument := ""
 	if len(input.Arguments) > 0 {
 		argument = input.Arguments[0]
@@ -27,7 +27,7 @@ func Create(input models.CommandInput) {
 
 	id, conn := connections.GetConnection(argument)
 	if id == "" || conn == nil {
-		return
+		return fmt.Errorf("connection not found")
 	}
 
 	directory := conn.Name
@@ -35,21 +35,22 @@ func Create(input models.CommandInput) {
 
 	connectionDetails := fmt.Sprintf("Server: %s\nPort: %s\nDatabase: %s\nUser: %s\n", conn.Server, conn.Port, conn.Database, conn.User)
 	if !scripting.AskYesNo(fmt.Sprintf("%s\nDo you want to create %s?", connectionDetails, conn.Database), false) {
-		return
+		return nil
 	}
+
+	resolved, err := connections.ResolvePassword(*conn)
+	if err != nil {
+		return err
+	}
+	conn = &resolved
 
 	switch conn.Type {
 	case models.SqlServer:
-		if err := createSQLServer(*conn, directory); err != nil {
-			panic(err)
-		}
+		return createSQLServer(*conn, directory)
 	case models.PostgreSql:
-		if err := createPostgreSQL(*conn, directory); err != nil {
-			panic(err)
-		}
+		return createPostgreSQL(*conn, directory)
 	default:
-		fmt.Printf("Create is not supported for %s\n", conn.Type)
-		return
+		return fmt.Errorf("create is not supported for %s", conn.Type)
 	}
 }
 

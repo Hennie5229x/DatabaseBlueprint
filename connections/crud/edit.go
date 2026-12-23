@@ -4,9 +4,9 @@ import (
 	"blueprint/connections"
 	"blueprint/models"
 	"fmt"
+	"strings"
 
 	"github.com/charmbracelet/huh"
-	"github.com/google/uuid"
 )
 
 func Edit(input models.CommandInput) {
@@ -32,12 +32,12 @@ func Edit(input models.CommandInput) {
 	}
 
 	var (
-		name     string              = conn.Name
-		server   string              = conn.Server
-		port     string              = conn.Port
-		database string              = conn.Database
-		username string              = conn.User
-		password string              = conn.Password
+		name     string = conn.Name
+		server   string = conn.Server
+		port     string = conn.Port
+		database string = conn.Database
+		username string = conn.User
+		password string
 		dbType   models.DatabaseType = conn.Type
 	)
 
@@ -71,7 +71,8 @@ func Edit(input models.CommandInput) {
 				Value(&username),
 
 			huh.NewInput().
-				Title("Password").
+				Title("Database password").
+				Description("Blue saves the password in .env. Leave blank to keep the current password.").
 				EchoMode(huh.EchoModePassword).
 				Value(&password),
 		),
@@ -87,14 +88,26 @@ func Edit(input models.CommandInput) {
 	}
 
 	updated := models.Connection{
-		Id:       uuid.NewString(),
-		Type:     dbType,
-		Name:     name,
-		Server:   server,
-		Port:     port,
-		Database: database,
-		User:     username,
-		Password: password,
+		Type:        dbType,
+		Name:        name,
+		Server:      server,
+		Port:        port,
+		Database:    database,
+		User:        username,
+		Id:          id,
+		PasswordEnv: conn.PasswordEnv,
+	}
+
+	if !strings.EqualFold(name, conn.Name) && NameExist(name, *config) {
+		fmt.Printf("Connection name %q already exists\n", name)
+		return
+	}
+	if password == "" {
+		password = conn.LegacyPassword
+	}
+	if err := connections.StorePassword(&updated, password); err != nil {
+		fmt.Println(err)
+		return
 	}
 
 	if err := connections.UpdateConnection(config, id, updated); err != nil {

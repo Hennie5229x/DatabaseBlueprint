@@ -1,7 +1,6 @@
 package connections
 
 import (
-	"blueprint/database"
 	"blueprint/models"
 	"fmt"
 	"strings"
@@ -15,42 +14,26 @@ func PadRight(text string, width int) string {
 	return text + strings.Repeat(" ", width-len(text))
 }
 
-func Test(input models.CommandInput) {
-
-	var Argument string = ""
-	if len(input.Arguments) > 0 {
-		Argument = input.Arguments[0]
+func Test(input models.CommandInput) error {
+	if len(input.Arguments) == 0 {
+		return fmt.Errorf("connection name required")
 	}
-
-	id, conn := GetConnection(Argument)
-
-	if id == "" || conn == nil {
-		//fmt.Println("❌ Failed to connect!")
-		return
+	_, conn := GetConnection(input.Arguments[0])
+	if conn == nil {
+		return fmt.Errorf("connection not found")
 	}
-
-	db, err := database.Connect(*conn)
-
+	db, err := Connect(*conn)
 	if err != nil {
-		fmt.Println("❌ Failed to connect!")
-		//panic(err)
-		return
+		return err
 	}
-
 	sqlDB, err := db.DB()
 	if err != nil {
-		fmt.Println("❌ Failed to connect!")
-		//panic(err)
-		return
+		return err
 	}
-
-	err = sqlDB.Ping()
-	if err != nil {
-		fmt.Println("❌ Failed to connect!")
-		//panic(err)
-		return
+	defer sqlDB.Close()
+	if err := sqlDB.Ping(); err != nil {
+		return err
 	}
-
 	fmt.Println("✅ Connected!")
-
+	return nil
 }

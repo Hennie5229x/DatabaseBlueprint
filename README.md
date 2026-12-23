@@ -100,6 +100,32 @@ blue create <connection-name>
 The `create` command asks for confirmation before creating or overwriting the
 target database.
 
+## Connection passwords
+
+Enter the database password in the masked field when you run `blue add`
+or `blue edit <connection-name>`. When a connection needs a new reference,
+Blue generates `BLUE_<NAME>_<GUID>` in all caps. It replaces punctuation
+such as hyphens in the connection name with underscores and removes hyphens
+from the GUID. For example, `webapp-dev` could use
+`BLUE_WEBAPP_DEV_7405E4AC1762465FBAD954CC940F9EEA`.
+
+Blue stores the variable name as `password_env` in `config.json`. Existing
+references stay exactly as saved, including when a connection is renamed.
+Blue saves the password in plaintext in `.env` beside `config.json` and
+creates `.env` the first time you save a password. If you use Blue in an app
+repository, add `.env` to that repository's `.gitignore`.
+
+You can leave the password blank when adding a connection to defer entering
+it. When editing, a blank password keeps the existing credential. If that
+credential is still in `config.json`, saving the edit moves it into `.env`.
+
+A non-empty shell environment variable takes precedence over `.env`. If
+neither supplies a password, Blue asks for it in a masked prompt. Choose **Use once** to keep it in
+memory for the command or **Save** to store it in `.env`. Choosing **Use once**
+works without a `.env` file. In a non-interactive
+run, a missing password produces an error that names the variable. Existing
+plaintext configurations continue to work until edited.
+
 ## PostgreSQL schema run order
 
 PostgreSQL exports use catalog dependencies to order the scripts in

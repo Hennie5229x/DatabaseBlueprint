@@ -14,15 +14,15 @@ func LoadConnections() (*models.ConnectionsFile, error) {
 	var config models.ConnectionsFile
 
 	if _, err := os.Stat(appinfo.ConnectionsFile); os.IsNotExist(err) {
-		SaveConnections(&config)
+		if err := SaveConnections(&config); err != nil {
+			return nil, err
+		}
 	}
 
 	data, err := os.ReadFile(appinfo.ConnectionsFile)
 	if err != nil {
 		return nil, err
 	}
-
-	// d
 
 	err = json.Unmarshal(data, &config)
 	if err != nil {

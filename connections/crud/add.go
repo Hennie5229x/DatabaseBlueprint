@@ -72,7 +72,8 @@ func Add(input models.CommandInput) {
 				Value(&username),
 
 			huh.NewInput().
-				Title("Password").
+				Title("Database password").
+				Description("Blue saves this password in .env. Leave blank to enter it when connecting.").
 				EchoMode(huh.EchoModePassword).
 				Value(&password),
 		),
@@ -81,17 +82,6 @@ func Add(input models.CommandInput) {
 	if err := form.Run(); err != nil {
 		return
 	}
-
-	//fmt.Println()
-	//fmt.Println("Connection Summary")
-	//fmt.Println("------------------")
-	//fmt.Printf("%-15s %s\n", "Name:", name)
-	//fmt.Printf("%-15s %s\n", "Type:", dbType)
-	//fmt.Printf("%-15s %s\n", "Server:", server)
-	//fmt.Printf("%-15s %s\n", "Database:", database)
-	//fmt.Printf("%-15s %s\n", "Username:", username)
-	//fmt.Printf("%-15s %s\n", "Password:", strings.Repeat("*", len(password)))
-	//fmt.Println()
 
 	config, err := connections.LoadConnections()
 	if err != nil {
@@ -111,7 +101,11 @@ func Add(input models.CommandInput) {
 		Port:     port,
 		Database: database,
 		User:     username,
-		Password: password,
+	}
+
+	if err := connections.StorePassword(&connection, password); err != nil {
+		fmt.Println(err)
+		return
 	}
 
 	config.Connections = append(config.Connections, connection)

@@ -110,8 +110,8 @@ func TestCommand() *cobra.Command {
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: connectionNameCompletion,
 		GroupID:           "connections",
-		Run: func(cmd *cobra.Command, args []string) {
-			connections.Test(inputFromArgs(args))
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return connections.Test(inputFromArgs(args))
 		},
 	}
 }
@@ -132,8 +132,8 @@ func ScriptCommand() *cobra.Command {
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: connectionNameCompletion,
 		GroupID:           "database",
-		Run: func(cmd *cobra.Command, args []string) {
-			scripting.Script(models.CommandInput{
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return scripting.Script(models.CommandInput{
 				RawArgs:   args,
 				Arguments: args,
 				StringFlags: map[string]string{
@@ -178,8 +178,8 @@ func CreateCommand() *cobra.Command {
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: connectionNameCompletion,
 		GroupID:           "database",
-		Run: func(cmd *cobra.Command, args []string) {
-			creating.Create(models.CommandInput{
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return creating.Create(models.CommandInput{
 				RawArgs:   args,
 				Arguments: args,
 				StringFlags: map[string]string{

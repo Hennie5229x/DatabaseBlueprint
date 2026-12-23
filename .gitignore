@@ -1,5 +1,6 @@
 blue
 config.json
+.env
 Output/
 output/
 TODO.md

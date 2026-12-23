@@ -2,7 +2,6 @@ package comparing
 
 import (
 	"blueprint/connections"
-	"blueprint/database"
 	postgresql "blueprint/database/comparing/PostgreSQL"
 	sqlserverComparing "blueprint/database/comparing/SQLServer"
 	"blueprint/database/scripting"
@@ -52,12 +51,12 @@ func Compare(input models.CommandInput) error {
 		return nil
 	}
 
-	dbSource, err := database.Connect(*source)
+	dbSource, err := connections.Connect(*source)
 	if err != nil {
 		return fmt.Errorf("connect to source: %w", err)
 	}
 	defer closeDatabase(dbSource)
-	dbTarget, err := database.Connect(*target)
+	dbTarget, err := connections.Connect(*target)
 	if err != nil {
 		return fmt.Errorf("connect to target: %w", err)
 	}
