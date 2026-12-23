@@ -94,14 +94,17 @@ func (s *Spinner) Update(message string) {
 
 // Stop finishes the spinner with a successful message.
 func (s *Spinner) Stop(message string) {
+	s.StopWithDuration(message, time.Since(s.startTime))
+}
+
+// StopWithDuration reports the measured duration of a completed operation.
+func (s *Spinner) StopWithDuration(message string, duration time.Duration) {
 	s.stopOnce.Do(func() {
 		close(s.stopTimer)
 		<-s.timerDone
 
-		duration := time.Since(s.startTime).Seconds()
-
 		s.pin.Stop(
-			fmt.Sprintf("%s in %.2fs", message, duration),
+			fmt.Sprintf("%s in %.2fs", message, duration.Seconds()),
 		)
 
 		s.cancelSpinner()

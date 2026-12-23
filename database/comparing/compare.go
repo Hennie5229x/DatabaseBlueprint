@@ -3,66 +3,89 @@ package comparing
 import (
 	"blueprint/connections"
 	"blueprint/database"
+	postgresql "blueprint/database/comparing/PostgreSQL"
 	sqlserverComparing "blueprint/database/comparing/SQLServer"
 	"blueprint/database/scripting"
 	"blueprint/models"
 	"fmt"
 	"path/filepath"
+	"strings"
+
+	"gorm.io/gorm"
 )
 
-func Compare(input models.CommandInput) {
-	var sourceArg string
-	var targetArg string
-	if len(input.Arguments) > 1 {
-		sourceArg = input.Arguments[0]
-		targetArg = input.Arguments[1]
+func Compare(input models.CommandInput) error {
+	if len(input.Arguments) != 2 {
+		return fmt.Errorf("a source and target connection are required")
+	}
+	sourceArg, targetArg := input.Arguments[0], input.Arguments[1]
+	sourceID, source := connections.GetConnection(sourceArg)
+	targetID, target := connections.GetConnection(targetArg)
+	if source == nil || target == nil {
+		return fmt.Errorf("source and target connections must exist")
+	}
+	if sourceID == targetID {
+		return fmt.Errorf("source and target must be different connections")
+	}
+	if source.Type != target.Type {
+		return fmt.Errorf("source and target database types must match")
+	}
+	if source.Type != models.SqlServer && source.Type != models.PostgreSql {
+		return fmt.Errorf("compare is not supported for %s", source.Type)
+	}
+	allowDropColumns := input.Flags["allow-drop-columns"]
+	if allowDropColumns && source.Type != models.PostgreSql {
+		return fmt.Errorf("--allow-drop-columns is supported for PostgreSQL only")
 	}
 
-	source_id, source_conn := connections.GetConnection(sourceArg)
-	target_id, target_conn := connections.GetConnection(targetArg)
-
-	if source_id == "" || source_conn == nil {
-		return
+	// Connection names also determine the output filename. Reject path components.
+	if strings.ContainsAny(sourceArg+targetArg, `/\`) {
+		return fmt.Errorf("connection names cannot contain path separators when generating migrations")
 	}
-	if target_id == "" || target_conn == nil {
-		return
-	}
-
 	outputPath := filepath.Join("Migrations", sourceArg+"-to-"+targetArg+".sql")
 	connectionDetails := fmt.Sprintf(
-		"Source: %s\nServer: %s\nPort: %s\nDatabase: %s\nUser: %s\n\nTarget: %s\nServer: %s\nPort: %s\nDatabase: %s\nUser: %s",
-		sourceArg,
-		source_conn.Server,
-		source_conn.Port,
-		source_conn.Database,
-		source_conn.User,
-		targetArg,
-		target_conn.Server,
-		target_conn.Port,
-		target_conn.Database,
-		target_conn.User,
+		"Source (desired): %s\nServer: %s\nPort: %s\nDatabase: %s\nUser: %s\n\nTarget (to migrate): %s\nServer: %s\nPort: %s\nDatabase: %s\nUser: %s",
+		sourceArg, source.Server, source.Port, source.Database, source.User,
+		targetArg, target.Server, target.Port, target.Database, target.User,
 	)
-	if !scripting.AskYesNo(fmt.Sprintf("%s\n\nDo you want to generate a migration from %s to %s?\nOutput: %s", connectionDetails, sourceArg, targetArg, outputPath), false) {
-		return
+	if !scripting.AskYesNo(fmt.Sprintf("%s\n\nGenerate a migration for the target using the source schema?\nOutput: %s", connectionDetails, outputPath), false) {
+		return nil
 	}
 
-	if source_conn.Type != target_conn.Type {
-		fmt.Println("Source and Target database type not the same!")
+	dbSource, err := database.Connect(*source)
+	if err != nil {
+		return fmt.Errorf("connect to source: %w", err)
 	}
-
-	if models.DatabaseType(source_conn.Id) == models.DatabaseType(target_conn.Id) {
-		fmt.Println("Source and Target cannot be the same connection!")
+	defer closeDatabase(dbSource)
+	dbTarget, err := database.Connect(*target)
+	if err != nil {
+		return fmt.Errorf("connect to target: %w", err)
 	}
+	defer closeDatabase(dbTarget)
 
-	db_source, _ := database.Connect(*source_conn)
-	db_target, _ := database.Connect(*target_conn)
-
-	switch source_conn.Type {
-
+	switch source.Type {
 	case models.SqlServer:
-		sqlserverComparing.Init(db_source, db_target, outputPath)
-	default:
-		fmt.Printf("Compare is not supported for %s\n", source_conn.Type)
-		return
+		sqlserverComparing.Init(dbSource, dbTarget, outputPath)
+	case models.PostgreSql:
+		plan, err := postgresql.GenerateMigration(dbSource, dbTarget, outputPath, postgresql.Options{AllowDropColumns: allowDropColumns})
+		if err != nil {
+			return fmt.Errorf("generate migration script: %w", err)
+		}
+		fmt.Printf("Migration script written to %s\n", outputPath)
+		fmt.Printf("%d proposed changes, %d items requiring review.\n", len(plan.Changes), len(plan.Reviews))
+		for _, warning := range plan.Warnings {
+			fmt.Printf("Warning: %s\n", warning)
+		}
+		if len(plan.Reviews) > 0 {
+			fmt.Println("The script is blocked until the review items are resolved.")
+			return fmt.Errorf("migration requires manual review")
+		}
+	}
+	return nil
+}
+
+func closeDatabase(db *gorm.DB) {
+	if pool, err := db.DB(); err == nil {
+		_ = pool.Close()
 	}
 }

@@ -16,13 +16,15 @@ func Partitions(db *gorm.DB) ([]models.Partition, error) {
 		SELECT child.oid, child_ns.nspname AS schema_name, child.relname AS name,
 		       parent_ns.nspname AS parent_schema, parent.relname AS parent_name,
 		       pg_get_expr(child.relpartbound, child.oid) AS bound,
-		       CASE WHEN parent.relkind = 'p' THEN pg_get_partkeydef(parent.oid) ELSE '' END AS partition_key,
+		       CASE WHEN child.relkind = 'p' THEN pg_get_partkeydef(child.oid) ELSE '' END AS partition_key,
+		       COALESCE(obj_description(child.oid, 'pg_class'), '') AS comment,
+		       obj_description(child.oid, 'pg_class') IS NOT NULL AS has_comment,
 	       ranked.depth
 		FROM ranked JOIN pg_class child ON child.oid = ranked.inhrelid
 		JOIN pg_class parent ON parent.oid = ranked.inhparent
 		JOIN pg_namespace child_ns ON child_ns.oid = child.relnamespace
 		JOIN pg_namespace parent_ns ON parent_ns.oid = parent.relnamespace
-		WHERE ranked.rn = 1 AND child.relispartition
+		WHERE ranked.rn = 1 AND child.relispartition AND child.relkind IN ('r', 'p')
 		  AND child_ns.nspname <> 'information_schema' AND child_ns.nspname !~ '^pg_'
 		ORDER BY ranked.depth, child_ns.nspname, child.relname
 	`).Scan(&partitions).Error

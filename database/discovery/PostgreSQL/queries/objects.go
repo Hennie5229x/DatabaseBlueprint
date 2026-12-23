@@ -9,7 +9,7 @@ import (
 func Schemas(db *gorm.DB) ([]models.Schema, error) {
 	var schemas []models.Schema
 	err := db.Raw(`
-		SELECT n.nspname AS name
+		SELECT n.oid AS oid, n.nspname AS name
 		FROM pg_namespace AS n
 		WHERE n.nspname <> 'information_schema'
 		  AND n.nspname !~ '^pg_'
@@ -21,7 +21,8 @@ func Schemas(db *gorm.DB) ([]models.Schema, error) {
 func Sequences(db *gorm.DB) ([]models.Sequence, error) {
 	var sequences []models.Sequence
 	err := db.Raw(`
-		SELECT n.nspname AS schema_name,
+		SELECT c.oid AS oid, COALESCE(owner_table.oid, 0) AS owner_table_oid,
+		       n.nspname AS schema_name,
 		       c.relname AS name,
 		       format_type(s.seqtypid, NULL) AS data_type,
 		       s.seqstart::text AS start_value,

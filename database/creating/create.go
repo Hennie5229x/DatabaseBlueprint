@@ -34,7 +34,7 @@ func Create(input models.CommandInput) {
 	applyConnectionOverrides(conn, input.StringFlags)
 
 	connectionDetails := fmt.Sprintf("Server: %s\nPort: %s\nDatabase: %s\nUser: %s\n", conn.Server, conn.Port, conn.Database, conn.User)
-	if !scripting.AskYesNo(fmt.Sprintf("%s\nDo you want to create %s?", connectionDetails, argument), false) {
+	if !scripting.AskYesNo(fmt.Sprintf("%s\nDo you want to create %s?", connectionDetails, conn.Database), false) {
 		return
 	}
 
@@ -54,6 +54,14 @@ func Create(input models.CommandInput) {
 }
 
 func createPostgreSQL(conn models.Connection, directory string) error {
+	runOrder, phased, err := loadPostgreSQLRunOrder(directory)
+	if err != nil {
+		return err
+	}
+	metadata, err := loadPostgreSQLDatabaseMetadata(directory)
+	if err != nil {
+		return err
+	}
 	adminDB, err := database.PostgreSQLConnectToDatabase(conn, "postgres")
 	if err != nil {
 		return err
@@ -70,10 +78,7 @@ func createPostgreSQL(conn models.Connection, directory string) error {
 			return err
 		}
 	}
-	metadata, err := loadPostgreSQLDatabaseMetadata(directory)
-	if err != nil {
-		return err
-	}
+	startTime := time.Now()
 	if err := database.PostgreSQLCreateDatabase(adminDB, conn.Database, metadata); err != nil {
 		return err
 	}
@@ -81,25 +86,38 @@ func createPostgreSQL(conn models.Connection, directory string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := executeRunOrder(targetDB, directory); err != nil {
-		return err
-	}
-	if err := executePostgreSQLSequenceOwnership(targetDB, directory); err != nil {
-		return err
+	if phased {
+		if err := executePostgreSQLPhase(targetDB, directory, runOrder, "pre_data"); err != nil {
+			return err
+		}
+	} else {
+		if _, err := executeRunOrder(targetDB, directory); err != nil {
+			return err
+		}
+		if err := executePostgreSQLSequenceOwnership(targetDB, directory); err != nil {
+			return err
+		}
 	}
 	if _, err := executePostgreSQLTableData(targetDB, directory); err != nil {
 		return err
 	}
+	if phased {
+		if err := executePostgreSQLPhase(targetDB, directory, runOrder, "post_data"); err != nil {
+			return err
+		}
+	}
 	if err := executePostgreSQLSequenceStates(targetDB, directory); err != nil {
 		return err
 	}
-	if _, err := executeForeignKeys(targetDB, directory); err != nil {
-		return err
+	if !phased {
+		if _, err := executeForeignKeys(targetDB, directory); err != nil {
+			return err
+		}
+		if err := executePostgreSQLIndexes(targetDB, directory); err != nil {
+			return err
+		}
 	}
-	if err := executePostgreSQLIndexes(targetDB, directory); err != nil {
-		return err
-	}
-	fmt.Printf("PostgreSQL database %s created and exported schema objects and table data restored.\n", conn.Database)
+	printCreateSummary("PostgreSQL", conn.Database, startTime)
 	return nil
 }
 
@@ -140,6 +158,7 @@ func createSQLServer(conn models.Connection, directory string) error {
 		}
 	}
 
+	startTime := time.Now()
 	metadata, err := loadDatabaseMetadata(directory)
 	if err != nil {
 		return err
@@ -154,8 +173,6 @@ func createSQLServer(conn models.Connection, directory string) error {
 		return err
 	}
 
-	startTime := time.Now()
-
 	if _, err := executeRunOrder(targetDB, directory); err != nil {
 		return err
 	}
@@ -168,9 +185,18 @@ func createSQLServer(conn models.Connection, directory string) error {
 		return err
 	}
 
-	fmt.Printf("\nTotal time: %.2fs\n", time.Since(startTime).Seconds())
+	printCreateSummary("SQL Server", conn.Database, startTime)
 
 	return nil
+}
+
+func printCreateSummary(engine, databaseName string, startTime time.Time) {
+	fmt.Print(formatCreateSummary(engine, databaseName, time.Since(startTime)))
+}
+
+func formatCreateSummary(engine, databaseName string, elapsed time.Duration) string {
+	return fmt.Sprintf("%s database %s created and exported schema objects and table data restored.\n\nTotal time: %.2fs\n",
+		engine, databaseName, elapsed.Seconds())
 }
 
 func loadDatabaseMetadata(directory string) (sqlservermodels.DatabaseMetadata, error) {
@@ -243,16 +269,24 @@ func executePostgreSQLIndexes(db *gorm.DB, directory string) error {
 	if err != nil {
 		return err
 	}
-	for _, indexFile := range indexFiles {
+	if len(indexFiles) == 0 {
+		return nil
+	}
+	indexSpinner := spinner.New("Indexes", "Applying indexes")
+	for index, indexFile := range indexFiles {
+		relativePath, _ := filepath.Rel(directory, indexFile)
+		indexSpinner.Update(fmt.Sprintf("[%d/%d] %s", index+1, len(indexFiles), filepath.ToSlash(relativePath)))
 		contents, err := os.ReadFile(indexFile)
 		if err != nil {
+			indexSpinner.Stop("Failed")
 			return err
 		}
 		if err := db.Exec(string(contents)).Error; err != nil {
-			relativePath, _ := filepath.Rel(directory, indexFile)
+			indexSpinner.Stop("Failed")
 			return fmt.Errorf("execute %s: %w", filepath.ToSlash(relativePath), err)
 		}
 	}
+	indexSpinner.Stop(fmt.Sprintf("%d indexes applied", len(indexFiles)))
 	return nil
 }
 
@@ -269,18 +303,29 @@ func executePostgreSQLSequenceOwnership(db *gorm.DB, directory string) error {
 	if err := json.Unmarshal(contents, &runOrder); err != nil {
 		return err
 	}
+	ownership := make(sqlservermodels.RunOrderFile, 0)
 	for _, item := range runOrder {
-		if !strings.HasPrefix(filepath.ToSlash(item.File), "SequenceOwnership/") {
-			continue
+		if strings.HasPrefix(filepath.ToSlash(item.File), "SequenceOwnership/") {
+			ownership = append(ownership, item)
 		}
+	}
+	if len(ownership) == 0 {
+		return nil
+	}
+	ownershipSpinner := spinner.New("Ownership", "Applying sequence ownership")
+	for index, item := range ownership {
+		ownershipSpinner.Update(fmt.Sprintf("[%d/%d] %s", index+1, len(ownership), item.Name))
 		fileContents, err := os.ReadFile(filepath.Join(directory, item.File))
 		if err != nil {
+			ownershipSpinner.Stop("Failed")
 			return err
 		}
 		if err := db.Exec(string(fileContents)).Error; err != nil {
+			ownershipSpinner.Stop("Failed")
 			return fmt.Errorf("execute %s: %w", item.File, err)
 		}
 	}
+	ownershipSpinner.Stop(fmt.Sprintf("%d sequence ownership links applied", len(ownership)))
 	return nil
 }
 
@@ -297,6 +342,8 @@ func executePostgreSQLTableData(db *gorm.DB, directory string) (int, error) {
 	contents, err := os.ReadFile(manifestPath)
 	if err != nil {
 		if os.IsNotExist(err) {
+			dataSpinner := spinner.New("Data", "Inserting table data")
+			dataSpinner.Stop("0 rows inserted")
 			return 0, nil
 		}
 		return 0, err
@@ -304,6 +351,7 @@ func executePostgreSQLTableData(db *gorm.DB, directory string) (int, error) {
 	if err := json.Unmarshal(contents, &manifest); err != nil {
 		return 0, err
 	}
+	dataSpinner := spinner.New("Data", "Inserting table data")
 	count := 0
 	dataPath := filepath.Join(directory, "TableData")
 	err = db.Transaction(func(tx *gorm.DB) error {
@@ -312,7 +360,8 @@ func executePostgreSQLTableData(db *gorm.DB, directory string) (int, error) {
 				return err
 			}
 		}
-		for _, table := range manifest.Tables {
+		for index, table := range manifest.Tables {
+			dataSpinner.Update(fmt.Sprintf("[%d/%d] %s", index+1, len(manifest.Tables), filepath.ToSlash(filepath.Join(table.SchemaPath, table.NamePath))))
 			dir := filepath.Join(dataPath, table.SchemaPath, table.NamePath)
 			files, err := sqlFilesRecursive(dir)
 			if err != nil {
@@ -332,7 +381,12 @@ func executePostgreSQLTableData(db *gorm.DB, directory string) (int, error) {
 		}
 		return nil
 	})
-	return count, err
+	if err != nil {
+		dataSpinner.Stop("Failed")
+		return 0, err
+	}
+	dataSpinner.Stop(fmt.Sprintf("%d rows inserted", count))
+	return count, nil
 }
 
 func executePostgreSQLSequenceStates(db *gorm.DB, directory string) error {
@@ -353,18 +407,26 @@ func executePostgreSQLSequenceStates(db *gorm.DB, directory string) error {
 	if err := json.Unmarshal(contents, &states); err != nil {
 		return err
 	}
-	for _, state := range states {
+	if len(states) == 0 {
+		return nil
+	}
+	sequenceSpinner := spinner.New("Sequences", "Restoring sequence states")
+	for index, state := range states {
+		sequenceSpinner.Update(fmt.Sprintf("[%d/%d] %s.%s", index+1, len(states), state.SchemaName, state.Name))
 		lastValue, err := strconv.ParseInt(state.LastValue, 10, 64)
 		if err != nil {
+			sequenceSpinner.Stop("Failed")
 			return fmt.Errorf("invalid saved sequence value for %s.%s: %w", state.SchemaName, state.Name, err)
 		}
 		qualified := database.QuotePostgreSQLIdentifier(state.SchemaName) + "." + database.QuotePostgreSQLIdentifier(state.Name)
 		regclass := database.QuotePostgreSQLLiteral(qualified) + "::regclass"
 		query := "SELECT pg_catalog.setval(" + regclass + ", " + strconv.FormatInt(lastValue, 10) + ", " + fmt.Sprintf("%t", state.IsCalled) + ")"
 		if err := db.Exec(query).Error; err != nil {
+			sequenceSpinner.Stop("Failed")
 			return fmt.Errorf("restore sequence state for %s.%s: %w", state.SchemaName, state.Name, err)
 		}
 	}
+	sequenceSpinner.Stop(fmt.Sprintf("%d sequence states restored", len(states)))
 	return nil
 }
 

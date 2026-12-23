@@ -30,7 +30,9 @@ func Tables(db *gorm.DB) ([]models.Table, error) {
 func TableColumns(db *gorm.DB) ([]models.Column, error) {
 	var columns []models.Column
 	err := db.Raw(`
-		SELECT tbl.oid AS table_oid,
+		SELECT tbl.oid AS table_oid, COALESCE(ad.oid, 0) AS default_oid,
+		       COALESCE(parent_ad.oid, 0) AS parent_default_oid,
+		       COALESCE(pg_get_expr(parent_ad.adbin, parent_ad.adrelid), '') AS parent_default_expression,
 		       n.nspname AS schema_name,
 		       tbl.relname AS table_name,
 		       a.attnum AS ordinal,
@@ -39,6 +41,8 @@ func TableColumns(db *gorm.DB) ([]models.Column, error) {
 		       NOT a.attnotnull AS nullable,
 		       COALESCE(pg_get_expr(ad.adbin, ad.adrelid), '') AS default_expression,
 		       CASE a.attidentity WHEN 'a' THEN 'ALWAYS' WHEN 'd' THEN 'BY DEFAULT' ELSE '' END AS identity_mode,
+		       COALESCE(identity_ns.nspname, '') AS identity_sequence_schema,
+		       COALESCE(identity_seq.relname, '') AS identity_sequence_name,
 	       COALESCE(seqopt.seqstart::text, '') AS identity_start,
 	       COALESCE(seqopt.seqincrement::text, '') AS identity_increment,
 	       COALESCE(seqopt.seqmin::text, '') AS identity_min,
@@ -57,6 +61,10 @@ func TableColumns(db *gorm.DB) ([]models.Column, error) {
 		JOIN pg_attribute AS a ON a.attrelid = tbl.oid
 		JOIN pg_type AS attr_type ON attr_type.oid = a.atttypid
 		LEFT JOIN pg_attrdef AS ad ON ad.adrelid = tbl.oid AND ad.adnum = a.attnum
+		LEFT JOIN pg_inherits AS parent_inh ON tbl.relispartition AND parent_inh.inhrelid = tbl.oid
+		LEFT JOIN pg_attribute AS parent_att ON parent_att.attrelid = parent_inh.inhparent
+		  AND parent_att.attname = a.attname AND NOT parent_att.attisdropped
+		LEFT JOIN pg_attrdef AS parent_ad ON parent_ad.adrelid = parent_att.attrelid AND parent_ad.adnum = parent_att.attnum
 		LEFT JOIN pg_collation AS coll ON coll.oid = a.attcollation
 		LEFT JOIN pg_namespace AS coll_ns ON coll_ns.oid = coll.collnamespace
 		LEFT JOIN pg_depend AS seqdep
@@ -66,12 +74,14 @@ func TableColumns(db *gorm.DB) ([]models.Column, error) {
 		 AND seqdep.refobjsubid = a.attnum
 		 AND seqdep.deptype = 'i'
 		LEFT JOIN pg_sequence AS seqopt ON seqopt.seqrelid = seqdep.objid
+		LEFT JOIN pg_class AS identity_seq ON identity_seq.oid = seqopt.seqrelid
+		LEFT JOIN pg_namespace AS identity_ns ON identity_ns.oid = identity_seq.relnamespace
 		WHERE tbl.relkind IN ('r', 'p')
 		  AND a.attnum > 0
 		  AND NOT a.attisdropped
 		  AND n.nspname <> 'information_schema'
 		  AND n.nspname !~ '^pg_'
-		  AND (tbl.relkind = 'p' OR NOT EXISTS (SELECT 1 FROM pg_inherits AS i WHERE i.inhrelid = tbl.oid OR i.inhparent = tbl.oid))
+		  AND (tbl.relkind = 'p' OR tbl.relispartition OR NOT EXISTS (SELECT 1 FROM pg_inherits AS i WHERE i.inhrelid = tbl.oid OR i.inhparent = tbl.oid))
 		ORDER BY n.nspname, tbl.relname, a.attnum
 	`).Scan(&columns).Error
 	return columns, err
@@ -80,7 +90,7 @@ func TableColumns(db *gorm.DB) ([]models.Column, error) {
 func TableConstraints(db *gorm.DB) ([]models.TableConstraint, error) {
 	var constraints []models.TableConstraint
 	err := db.Raw(`
-		SELECT tbl.oid AS table_oid,
+		SELECT con.oid AS oid, tbl.oid AS table_oid,
 		       n.nspname AS schema_name,
 		       tbl.relname AS table_name,
 		       con.conname AS name,
@@ -89,11 +99,12 @@ func TableConstraints(db *gorm.DB) ([]models.TableConstraint, error) {
 		FROM pg_constraint AS con
 		JOIN pg_class AS tbl ON tbl.oid = con.conrelid
 		JOIN pg_namespace AS n ON n.oid = tbl.relnamespace
-		WHERE con.contype IN ('p', 'u', 'c', 'f', 'x')
+		WHERE con.contype IN ('p', 'u', 'c', 'f', 'x') AND con.conparentid = 0
 		  AND tbl.relkind IN ('r', 'p')
 		  AND n.nspname <> 'information_schema'
 		  AND n.nspname !~ '^pg_'
-		  AND (tbl.relkind = 'p' OR NOT EXISTS (SELECT 1 FROM pg_inherits AS i WHERE i.inhrelid = tbl.oid OR i.inhparent = tbl.oid))
+		  AND (NOT tbl.relispartition OR (con.conislocal AND con.coninhcount = 0))
+		  AND (tbl.relkind = 'p' OR tbl.relispartition OR NOT EXISTS (SELECT 1 FROM pg_inherits AS i WHERE i.inhrelid = tbl.oid OR i.inhparent = tbl.oid))
 		ORDER BY n.nspname, tbl.relname, con.contype, con.conname
 	`).Scan(&constraints).Error
 	return constraints, err
@@ -106,7 +117,12 @@ func Indexes(db *gorm.DB) ([]models.Index, error) {
 	       index_ns.nspname AS schema_name,
 	       tbl.relname AS table_name,
 	       index_rel.relname AS name,
-	       pg_get_indexdef(index_rel.oid, 0, false) AS definition,
+	       -- Recreate attached indexes recursively instead of leaving an invalid parent.
+	       CASE WHEN index_rel.relkind = 'I' THEN
+	           replace(pg_get_indexdef(index_rel.oid, 0, false),
+	                   format(' ON ONLY %s USING ', tbl.oid::regclass),
+	                   format(' ON %s USING ', tbl.oid::regclass))
+	           ELSE pg_get_indexdef(index_rel.oid, 0, false) END AS definition,
 	       am.amname AS access_method,
 	       idx.indisunique AS is_unique,
 	       idx.indpred IS NOT NULL AS is_partial,
@@ -132,7 +148,8 @@ func Indexes(db *gorm.DB) ([]models.Index, error) {
 		  AND constraint_index.oid IS NULL
 		  AND table_ns.nspname <> 'information_schema'
 		  AND table_ns.nspname !~ '^pg_'
-		  AND (tbl.relkind = 'p' OR NOT EXISTS (SELECT 1 FROM pg_inherits AS i WHERE i.inhrelid = tbl.oid OR i.inhparent = tbl.oid))
+		  AND NOT EXISTS (SELECT 1 FROM pg_inherits AS i WHERE i.inhrelid = index_rel.oid)
+		  AND (tbl.relkind = 'p' OR tbl.relispartition OR NOT EXISTS (SELECT 1 FROM pg_inherits AS i WHERE i.inhrelid = tbl.oid OR i.inhparent = tbl.oid))
 		ORDER BY table_ns.nspname, tbl.relname, index_rel.relname
 	`).Scan(&indexes).Error
 	return indexes, err

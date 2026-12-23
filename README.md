@@ -3,8 +3,7 @@
 Database Blueprint exports database structure and data into readable `.sql`
 files that can be committed to Git and recreated later.
 
-Currently, SQL Server is supported. PostgreSQL, MySQL, and SQLite are planned
-and are already defined in the database type configuration.
+SQL Server and PostgreSQL are supported. MySQL and SQLite are planned.
 
 ## Install and Update (Linux and macOS)
 
@@ -100,6 +99,46 @@ blue create <connection-name>
 
 The `create` command asks for confirmation before creating or overwriting the
 target database.
+
+## PostgreSQL schema run order
+
+PostgreSQL exports use catalog dependencies to order the scripts in
+`RunOrder.json`. Run the `pre_data` scripts in order, load the table data,
+then run the `post_data` scripts in order and restore sequence states. The
+`create` command handles these steps automatically. Older exports without
+phases remain readable.
+
+Column defaults and table constraints are scripted separately from tables.
+Indexes and foreign keys are applied after data, followed by any dependent
+operations in the order recorded in the manifest. Triggers are created after
+data loading, and populated materialized views are refreshed after their
+prerequisites. Refreshing recomputes their contents from the restored data.
+
+The planner reports cycles and dependencies on unsupported user objects
+instead of emitting an unsafe order. PostgreSQL does not record every
+dependency in string-bodied functions or dynamic SQL. Function body checking
+is disabled during schema restoration, so review runtime dependencies separately.
+Objects outside the exporter's supported schema scope are not automatically
+scripted.
+
+To run the disposable PostgreSQL regression test, set
+`BLUEPRINT_TEST_POSTGRES_RUNORDER_DSN` to a test server connection with
+permission to create and drop databases, then run
+`go test ./database/creating -run TestPostgreSQLRunOrderRestore -count=1`.
+The test creates and removes uniquely named databases on that server.
+
+## PostgreSQL migration scripts
+
+Compare a desired source schema against the target database to migrate:
+
+```bash
+blue compare <desired-source> <current-target>
+```
+
+The command writes a reviewable script under `Migrations/` and never applies
+it. Column drops require an explicit option. See the
+[PostgreSQL migration MVP guide](database/comparing/PostgreSQL/README.md) for
+supported changes, safety checks and testing instructions.
 
 ## Useful Commands
 

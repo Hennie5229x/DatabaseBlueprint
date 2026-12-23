@@ -1,6 +1,7 @@
 package models
 
 type Schema struct {
+	OID  uint32 `gorm:"column:oid"`
 	Name string
 }
 
@@ -32,11 +33,6 @@ type CompositeAttribute struct {
 	TypeOID   uint32 `gorm:"column:type_oid"`
 }
 
-type TypeDependency struct {
-	TypeOID      uint32 `gorm:"column:type_oid"`
-	DependsOnOID uint32 `gorm:"column:depends_on_oid"`
-}
-
 type Table struct {
 	OID          uint32 `gorm:"column:oid"`
 	SchemaName   string
@@ -54,6 +50,8 @@ type Partition struct {
 	ParentName   string
 	Bound        string
 	PartitionKey string
+	Comment      string
+	HasComment   bool
 	Depth        int
 }
 
@@ -67,29 +65,35 @@ type ForeignTable struct {
 }
 
 type Column struct {
-	TableOID          uint32 `gorm:"column:table_oid"`
-	SchemaName        string
-	TableName         string
-	Ordinal           int
-	Name              string
-	DataType          string
-	Nullable          bool
-	DefaultExpression string
-	IdentityMode      string
-	IdentityStart     string
-	IdentityIncrement string
-	IdentityMin       string
-	IdentityMax       string
-	IdentityCache     string
-	IdentityCycles    bool
-	GeneratedMode     string
-	GeneratedExpr     string
-	Collation         string
-	Comment           string
-	HasComment        bool
+	TableOID                uint32 `gorm:"column:table_oid"`
+	SchemaName              string
+	TableName               string
+	Ordinal                 int
+	Name                    string
+	DataType                string
+	Nullable                bool
+	DefaultExpression       string
+	DefaultOID              uint32 `gorm:"column:default_oid"`
+	ParentDefaultOID        uint32 `gorm:"column:parent_default_oid"`
+	ParentDefaultExpression string
+	IdentityMode            string
+	IdentitySequenceSchema  string
+	IdentitySequenceName    string
+	IdentityStart           string
+	IdentityIncrement       string
+	IdentityMin             string
+	IdentityMax             string
+	IdentityCache           string
+	IdentityCycles          bool
+	GeneratedMode           string
+	GeneratedExpr           string
+	Collation               string
+	Comment                 string
+	HasComment              bool
 }
 
 type TableConstraint struct {
+	OID            uint32 `gorm:"column:oid"`
 	TableOID       uint32 `gorm:"column:table_oid"`
 	SchemaName     string
 	TableName      string
@@ -115,20 +119,12 @@ type Index struct {
 }
 
 type Routine struct {
-	OID                  uint32 `gorm:"column:oid"`
-	SchemaName           string
-	Name                 string
-	IdentityArguments    string
-	Kind                 string
-	Definition           string
-	HasTableDependencies bool
-	HasViewDependencies  bool
-	IsTriggerFunction    bool
-}
-
-type RoutineDependency struct {
-	RoutineOID   uint32 `gorm:"column:routine_oid"`
-	DependsOnOID uint32 `gorm:"column:depends_on_oid"`
+	OID               uint32 `gorm:"column:oid"`
+	SchemaName        string
+	Name              string
+	IdentityArguments string
+	Kind              string
+	Definition        string
 }
 
 type View struct {
@@ -145,11 +141,6 @@ type View struct {
 	IsPopulated    bool
 }
 
-type ViewDependency struct {
-	ViewOID      uint32 `gorm:"column:view_oid"`
-	DependsOnOID uint32 `gorm:"column:depends_on_oid"`
-}
-
 type Trigger struct {
 	OID        uint32 `gorm:"column:oid"`
 	SchemaName string
@@ -161,19 +152,21 @@ type Trigger struct {
 }
 
 type Sequence struct {
-	SchemaName  string
-	Name        string
-	DataType    string
-	StartValue  string
-	IncrementBy string
-	MinValue    string
-	MaxValue    string
-	CacheSize   string
-	Cycles      bool
-	OwnerSchema string
-	OwnerTable  string
-	OwnerColumn string
-	IsIdentity  bool
+	OID           uint32 `gorm:"column:oid"`
+	OwnerTableOID uint32 `gorm:"column:owner_table_oid"`
+	SchemaName    string
+	Name          string
+	DataType      string
+	StartValue    string
+	IncrementBy   string
+	MinValue      string
+	MaxValue      string
+	CacheSize     string
+	Cycles        bool
+	OwnerSchema   string
+	OwnerTable    string
+	OwnerColumn   string
+	IsIdentity    bool
 }
 
 type SequenceState struct {
@@ -197,7 +190,16 @@ type ColumnGeneration struct {
 type RunOrder []RunOrderObject
 
 type RunOrderObject struct {
-	File  string `json:"file"`
-	Name  string `json:"name"`
-	Order int    `json:"order"`
+	File      string           `json:"file"`
+	Name      string           `json:"name"`
+	Order     int              `json:"order"`
+	Phase     string           `json:"phase,omitempty"`
+	Address   CatalogAddress   `json:"-"`
+	Requires  []CatalogAddress `json:"-"`
+	RefreshOf CatalogAddress   `json:"-"`
+}
+
+type CatalogAddress struct {
+	Class string
+	OID   uint32
 }

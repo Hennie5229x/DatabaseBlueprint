@@ -19,13 +19,10 @@ func Triggers(db *gorm.DB) ([]models.Trigger, error) {
 		FROM pg_trigger AS t
 		JOIN pg_class AS relation ON relation.oid = t.tgrelid
 		JOIN pg_namespace AS n ON n.oid = relation.relnamespace
-		WHERE NOT t.tgisinternal
-		  AND relation.relkind IN ('r', 'v')
+		WHERE NOT t.tgisinternal AND COALESCE((to_jsonb(t)->>'tgparentid')::oid, 0) = 0
+		  AND relation.relkind IN ('r', 'p', 'v')
 		  AND n.nspname <> 'information_schema'
 		  AND n.nspname !~ '^pg_'
-		  AND (relation.relkind = 'v' OR NOT EXISTS (
-		      SELECT 1 FROM pg_inherits AS i WHERE i.inhrelid = relation.oid OR i.inhparent = relation.oid
-		  ))
 		ORDER BY n.nspname, relation.relname, t.tgname
 	`).Scan(&triggers).Error
 	return triggers, err

@@ -204,20 +204,23 @@ func CreateCommand() *cobra.Command {
 }
 
 func CompareCommand() *cobra.Command {
+	var allowDropColumns bool
 
 	cmd := &cobra.Command{
-		Use:               "compare <source-connection-name> <taget-connection-name>",
+		Use:               "compare <source-connection-name> <target-connection-name>",
 		Short:             "Compare two databases and generate migration scripts",
 		Args:              cobra.ExactArgs(2),
 		ValidArgsFunction: connectionNameCompletion,
 		GroupID:           "database",
-		Run: func(cmd *cobra.Command, args []string) {
-			comparing.Compare(models.CommandInput{
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return comparing.Compare(models.CommandInput{
 				RawArgs:   args,
 				Arguments: args,
+				Flags:     map[string]bool{"allow-drop-columns": allowDropColumns},
 			})
 		},
 	}
+	cmd.Flags().BoolVar(&allowDropColumns, "allow-drop-columns", false, "Include PostgreSQL column drops, which permanently delete data")
 	return cmd
 }
 

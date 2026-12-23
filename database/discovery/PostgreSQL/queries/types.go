@@ -97,23 +97,3 @@ func CompositeAttributes(db *gorm.DB, typeOID uint32) ([]models.CompositeAttribu
 	`, typeOID).Scan(&attributes).Error
 	return attributes, err
 }
-
-func TypeDependencies(db *gorm.DB) ([]models.TypeDependency, error) {
-	var dependencies []models.TypeDependency
-	err := db.Raw(`
-		SELECT t.oid AS type_oid, t.typbasetype AS depends_on_oid
-		FROM pg_type AS t
-		WHERE t.typtype = 'd' AND t.typbasetype <> 0
-		UNION
-		SELECT t.oid AS type_oid, a.atttypid AS depends_on_oid
-		FROM pg_type AS t
-		JOIN pg_attribute AS a ON a.attrelid = t.typrelid
-		WHERE t.typtype = 'c' AND a.attnum > 0 AND NOT a.attisdropped
-		UNION
-		SELECT t.oid AS type_oid, r.rngsubtype AS depends_on_oid
-		FROM pg_type AS t
-		JOIN pg_range AS r ON r.rngtypid = t.oid
-		ORDER BY type_oid, depends_on_oid
-	`).Scan(&dependencies).Error
-	return dependencies, err
-}

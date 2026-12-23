@@ -31,24 +31,22 @@ func ExportWithOptions(db *gorm.DB, directory string, dataOnly, schemaOnly bool)
 			}
 		}
 		if !schemaOnly {
-			return exportTableData(tx, directory)
+			return exportTableData(tx, directory, !dataOnly)
 		}
 		return nil
 	})
 }
 
-func exportTableData(db *gorm.DB, directory string) error {
+func exportTableData(db *gorm.DB, directory string, foreignKeysAfterData bool) error {
 	sequences, err := queries.Sequences(db)
 	if err != nil {
 		return fmt.Errorf("discover PostgreSQL sequences for data export: %w", err)
 	}
 	sequenceStates := make([]models.SequenceState, 0, len(sequences))
 	if err := writeWithProgress("Sequence Data", "sequence states", sequences, func(sequence models.Sequence) string { return sequence.SchemaName + "." + sequence.Name }, func(sequence models.Sequence) error {
-		qualified := database.QuotePostgreSQLIdentifier(sequence.SchemaName) + "." + database.QuotePostgreSQLIdentifier(sequence.Name)
-		var state models.SequenceState
-		state.SchemaName, state.Name = sequence.SchemaName, sequence.Name
-		if err := db.Raw("SELECT last_value::text AS last_value, is_called FROM " + qualified).Scan(&state).Error; err != nil {
-			return fmt.Errorf("read sequence state for %s.%s: %w", sequence.SchemaName, sequence.Name, err)
+		state, err := readPostgreSQLSequenceState(db, sequence)
+		if err != nil {
+			return err
 		}
 		sequenceStates = append(sequenceStates, state)
 		return nil
@@ -66,7 +64,7 @@ func exportTableData(db *gorm.DB, directory string) error {
 	if err != nil {
 		return fmt.Errorf("discover PostgreSQL foreign-key data dependencies: %w", err)
 	}
-	order, deferConstraints, err := orderDataTables(tables, dependencies)
+	order, deferConstraints, err := orderDataTables(tables, dependencies, foreignKeysAfterData)
 	if err != nil {
 		return err
 	}
@@ -106,6 +104,28 @@ func exportTableData(db *gorm.DB, directory string) error {
 		Tables           []dataTableRef `json:"tables"`
 		DeferConstraints bool           `json:"defer_constraints"`
 	}{dataTableRefs(order), deferConstraints})
+}
+
+func readPostgreSQLSequenceState(db *gorm.DB, sequence models.Sequence) (models.SequenceState, error) {
+	qualified := database.QuotePostgreSQLIdentifier(sequence.SchemaName) + "." + database.QuotePostgreSQLIdentifier(sequence.Name)
+	var values struct {
+		LastValue string
+		IsCalled  bool
+	}
+	result := db.Raw("SELECT last_value::text AS last_value, is_called FROM " + qualified).Scan(&values)
+	if result.Error != nil {
+		return models.SequenceState{}, fmt.Errorf("read sequence state for %s.%s: %w", sequence.SchemaName, sequence.Name, result.Error)
+	}
+	if result.RowsAffected != 1 {
+		return models.SequenceState{}, fmt.Errorf("read sequence state for %s.%s: expected one row, got %d", sequence.SchemaName, sequence.Name, result.RowsAffected)
+	}
+	// GORM's Scan resets its destination, so retain the discovered identity separately.
+	return models.SequenceState{
+		SchemaName: sequence.SchemaName,
+		Name:       sequence.Name,
+		LastValue:  values.LastValue,
+		IsCalled:   values.IsCalled,
+	}, nil
 }
 
 func tableDataFileName(keyValues string, rowNumber int, used map[string]bool) (string, error) {
@@ -154,7 +174,7 @@ func dataTableRefs(tables []models.Table) []dataTableRef {
 	return refs
 }
 
-func orderDataTables(tables []models.Table, dependencies []queries.DataDependency) ([]models.Table, bool, error) {
+func orderDataTables(tables []models.Table, dependencies []queries.DataDependency, foreignKeysAfterData bool) ([]models.Table, bool, error) {
 	byName := make(map[string]models.Table, len(tables))
 	for _, table := range tables {
 		byName[table.SchemaName+"."+table.Name] = table
@@ -199,6 +219,18 @@ func orderDataTables(tables []models.Table, dependencies []queries.DataDependenc
 			}
 		}
 		if len(ready) == 0 {
+			// A full restore adds foreign keys after loading the data. Cyclic
+			// references therefore need no deferred constraints in that case.
+			if foreignKeysAfterData {
+				for name := range remaining {
+					ready = append(ready, name)
+				}
+				sort.Strings(ready)
+				for _, name := range ready {
+					ordered = append(ordered, byName[name])
+				}
+				return ordered, false, nil
+			}
 			for child := range remaining {
 				for parent, deferrable := range deps[child] {
 					if remaining[parent] && !deferrable {
@@ -255,14 +287,6 @@ func exportDatabase(db *gorm.DB, directory string) error {
 			return fmt.Errorf("discover details for PostgreSQL type %s.%s: %w", types[index].SchemaName, types[index].Name, err)
 		}
 	}
-	typeDependencies, err := queries.TypeDependencies(db)
-	if err != nil {
-		return fmt.Errorf("discover PostgreSQL type dependencies: %w", err)
-	}
-	types, err = orderTypes(types, typeDependencies)
-	if err != nil {
-		return err
-	}
 	columnGenerations, err := queries.ColumnGenerations(db)
 	if err != nil {
 		return fmt.Errorf("discover PostgreSQL identity columns and sequence defaults: %w", err)
@@ -298,25 +322,9 @@ func exportDatabase(db *gorm.DB, directory string) error {
 	if err != nil {
 		return fmt.Errorf("discover PostgreSQL functions and procedures: %w", err)
 	}
-	routineDependencies, err := queries.RoutineDependencies(db)
-	if err != nil {
-		return fmt.Errorf("discover PostgreSQL routine dependencies: %w", err)
-	}
-	preTableRoutines, postTableRoutines, postViewRoutines, err := orderRoutines(routines, routineDependencies)
-	if err != nil {
-		return err
-	}
 	views, err := queries.Views(db)
 	if err != nil {
 		return fmt.Errorf("discover PostgreSQL views: %w", err)
-	}
-	viewDependencies, err := queries.ViewDependencies(db)
-	if err != nil {
-		return fmt.Errorf("discover PostgreSQL view dependencies: %w", err)
-	}
-	views, err = orderViews(views, viewDependencies)
-	if err != nil {
-		return err
 	}
 	triggers, err := queries.Triggers(db)
 	if err != nil {
@@ -342,13 +350,13 @@ func exportDatabase(db *gorm.DB, directory string) error {
 		constraintsByTable[constraint.TableOID] = append(constraintsByTable[constraint.TableOID], constraint)
 	}
 
-	order := make(models.RunOrder, 0, len(schemas)+len(types)+len(sequences)*2+len(preTableRoutines)+len(postTableRoutines)+len(postViewRoutines)+len(tables)+len(constraints)+len(views)+len(triggers)+len(indexes)*2)
+	order := make(models.RunOrder, 0, len(schemas)+len(types)+len(sequences)*2+len(routines)+len(tables)+len(constraints)+len(views)+len(triggers)+len(indexes)*2)
 	if err := writeWithProgress("Schemas", "schemas", schemas, func(schema models.Schema) string { return schema.Name }, func(schema models.Schema) error {
 		file := filepath.ToSlash(filepath.Join("Schemas", fileComponent(schema.Name)+".sql"))
 		if err := writeSQL(filepath.Join(directory, filepath.FromSlash(file)), CreateSchemaSQL(schema)); err != nil {
 			return err
 		}
-		order = append(order, models.RunOrderObject{File: file, Name: schema.Name, Order: len(order) + 1})
+		order = append(order, schemaStep(file, schema.Name, "pg_namespace", schema.OID, "pre_data"))
 		return nil
 	}); err != nil {
 		return err
@@ -358,7 +366,7 @@ func exportDatabase(db *gorm.DB, directory string) error {
 		if err := writeSQL(filepath.Join(directory, filepath.FromSlash(file)), CreateTypeSQL(typ)); err != nil {
 			return err
 		}
-		order = append(order, models.RunOrderObject{File: file, Name: typ.SchemaName + "." + typ.Name, Order: len(order) + 1})
+		order = append(order, schemaStep(file, typ.SchemaName+"."+typ.Name, "pg_type", typ.OID, "pre_data"))
 		return nil
 	}); err != nil {
 		return err
@@ -378,19 +386,19 @@ func exportDatabase(db *gorm.DB, directory string) error {
 		if err := writeSQL(filepath.Join(directory, filepath.FromSlash(file)), CreateSequenceSQL(sequence)); err != nil {
 			return err
 		}
-		order = append(order, models.RunOrderObject{File: file, Name: SequenceRunOrder(sequence), Order: len(order) + 1})
+		order = append(order, schemaStep(file, SequenceRunOrder(sequence), "pg_class", sequence.OID, "pre_data"))
 		if ownership := SequenceOwnershipSQL(sequence); ownership != "" {
 			ownerFile := filepath.ToSlash(filepath.Join("SequenceOwnership", fileComponent(sequence.SchemaName), fileComponent(sequence.Name)+".sql"))
 			if err := writeSQL(filepath.Join(directory, filepath.FromSlash(ownerFile)), ownership); err != nil {
 				return err
 			}
-			order = append(order, models.RunOrderObject{File: ownerFile, Name: SequenceRunOrder(sequence) + " ownership", Order: len(order) + 1})
+			order = append(order, dependentStep(ownerFile, SequenceRunOrder(sequence)+" ownership", "pre_data", address("pg_class", sequence.OID), address("pg_class", sequence.OwnerTableOID)))
 		}
 		return nil
 	}); err != nil {
 		return err
 	}
-	if err := writeRoutinesWithProgress(directory, &order, preTableRoutines); err != nil {
+	if err := writeRoutinesWithProgress(directory, &order, routines); err != nil {
 		return err
 	}
 	if err := writeWithProgress("Tables", "tables", tables, func(table models.Table) string { return table.SchemaName + "." + table.Name }, func(table models.Table) error {
@@ -422,7 +430,7 @@ func exportDatabase(db *gorm.DB, directory string) error {
 		if err := writeSQL(filepath.Join(directory, filepath.FromSlash(file)), CreateForeignKeySQL(constraint)); err != nil {
 			return err
 		}
-		order = append(order, models.RunOrderObject{File: file, Name: constraint.Name, Order: len(order) + 1})
+		order = append(order, schemaStep(file, constraint.Name, "pg_constraint", constraint.OID, "post_data"))
 		return nil
 	}); err != nil {
 		return err
@@ -432,8 +440,9 @@ func exportDatabase(db *gorm.DB, directory string) error {
 		if err := writeSQL(filepath.Join(directory, filepath.FromSlash(file)), CreatePartitionSQL(partition)); err != nil {
 			return err
 		}
-		order = append(order, models.RunOrderObject{File: file, Name: partition.SchemaName + "." + partition.Name, Order: len(order) + 1})
-		return nil
+		order = append(order, schemaStep(file, partition.SchemaName+"."+partition.Name, "pg_class", partition.OID, preData))
+		table := models.Table{OID: partition.OID, SchemaName: partition.SchemaName, Name: partition.Name, Comment: partition.Comment, HasComment: partition.HasComment}
+		return writePostgreSQLTableExtras(directory, &order, table, columnsByTable[partition.OID], constraintsByTable[partition.OID])
 	}); err != nil {
 		return err
 	}
@@ -443,7 +452,7 @@ func exportDatabase(db *gorm.DB, directory string) error {
 		if err := writeSQL(filepath.Join(directory, filepath.FromSlash(file)), CreateForeignTableSQL(table)); err != nil {
 			return err
 		}
-		order = append(order, models.RunOrderObject{File: file, Name: table.SchemaName + "." + table.Name, Order: len(order) + 1})
+		order = append(order, schemaStep(file, table.SchemaName+"."+table.Name, "pg_class", table.OID, "pre_data"))
 		serverSet[table.ServerName] = struct{}{}
 		return nil
 	}); err != nil {
@@ -459,9 +468,6 @@ func exportDatabase(db *gorm.DB, directory string) error {
 			return err
 		}
 	}
-	if err := writeRoutinesWithProgress(directory, &order, postTableRoutines); err != nil {
-		return err
-	}
 	if err := writeWithProgress("Views", "views", views, func(view models.View) string { return view.SchemaName + "." + view.Name }, func(view models.View) error {
 		directoryName := "Views"
 		if view.Kind == "m" {
@@ -471,12 +477,19 @@ func exportDatabase(db *gorm.DB, directory string) error {
 		if err := writeSQL(filepath.Join(directory, filepath.FromSlash(file)), CreateViewSQL(view)); err != nil {
 			return err
 		}
-		order = append(order, models.RunOrderObject{File: file, Name: view.SchemaName + "." + view.Name, Order: len(order) + 1})
+		order = append(order, schemaStep(file, view.SchemaName+"."+view.Name, "pg_class", view.OID, "pre_data"))
+		if view.Kind == "m" && view.IsPopulated {
+			refreshFile := filepath.ToSlash(filepath.Join("MaterializedViewRefresh", fileComponent(view.SchemaName), fileComponent(view.Name)+".sql"))
+			qualified := database.QuotePostgreSQLIdentifier(view.SchemaName) + "." + database.QuotePostgreSQLIdentifier(view.Name)
+			if err := writeSQL(filepath.Join(directory, filepath.FromSlash(refreshFile)), "REFRESH MATERIALIZED VIEW "+qualified+";"); err != nil {
+				return err
+			}
+			step := dependentStep(refreshFile, view.SchemaName+"."+view.Name+" refresh", "post_data", address("pg_class", view.OID))
+			step.RefreshOf = address("pg_class", view.OID)
+			order = append(order, step)
+		}
 		return nil
 	}); err != nil {
-		return err
-	}
-	if err := writeRoutinesWithProgress(directory, &order, postViewRoutines); err != nil {
 		return err
 	}
 	if len(routines) == 0 {
@@ -494,13 +507,13 @@ func exportDatabase(db *gorm.DB, directory string) error {
 		if err := writeSQL(filepath.Join(directory, filepath.FromSlash(file)), CreateTriggerSQL(trigger)); err != nil {
 			return err
 		}
-		order = append(order, models.RunOrderObject{File: file, Name: trigger.SchemaName + "." + trigger.TableName + "." + trigger.Name, Order: len(order) + 1})
+		order = append(order, schemaStep(file, trigger.SchemaName+"."+trigger.TableName+"."+trigger.Name, "pg_trigger", trigger.OID, "post_data"))
 		if stateSQL := TriggerStateSQL(trigger); stateSQL != "" {
 			stateFile := filepath.ToSlash(filepath.Join("TriggerStates", fileComponent(trigger.SchemaName), fileComponent(trigger.TableName), fileComponent(trigger.Name)+".sql"))
 			if err := writeSQL(filepath.Join(directory, filepath.FromSlash(stateFile)), stateSQL); err != nil {
 				return err
 			}
-			order = append(order, models.RunOrderObject{File: stateFile, Name: trigger.SchemaName + "." + trigger.TableName + "." + trigger.Name + " state", Order: len(order) + 1})
+			order = append(order, dependentStep(stateFile, trigger.SchemaName+"."+trigger.TableName+"."+trigger.Name+" state", "post_data", address("pg_trigger", trigger.OID)))
 		}
 		return nil
 	}); err != nil {
@@ -511,10 +524,14 @@ func exportDatabase(db *gorm.DB, directory string) error {
 		if err := writeSQL(filepath.Join(directory, filepath.FromSlash(file)), CreateIndexSQL(index)); err != nil {
 			return err
 		}
-		order = append(order, models.RunOrderObject{File: file, Name: index.SchemaName + "." + index.Name, Order: len(order) + 1})
+		order = append(order, schemaStep(file, index.SchemaName+"."+index.Name, "pg_class", index.OID, "post_data"))
 		return nil
 	}); err != nil {
 		return err
+	}
+	order, err = planPostgreSQLRunOrder(db, order)
+	if err != nil {
+		return fmt.Errorf("plan PostgreSQL schema run order: %w", err)
 	}
 	return writeJSON(filepath.Join(directory, "RunOrder.json"), order)
 }
@@ -527,7 +544,7 @@ func appendRoutine(directory string, order *models.RunOrder, routine models.Rout
 		return err
 	}
 	name := routine.SchemaName + "." + routine.Name + "(" + routine.IdentityArguments + ")"
-	*order = append(*order, models.RunOrderObject{File: file, Name: name, Order: len(*order) + 1})
+	*order = append(*order, schemaStep(file, name, "pg_proc", routine.OID, "pre_data"))
 	return nil
 }
 
@@ -551,16 +568,62 @@ func writeWithProgress[T any](prefix, noun string, items []T, label func(T) stri
 
 func writePostgreSQLTable(directory string, order *models.RunOrder, table models.Table, columns map[uint32][]models.Column, constraints map[uint32][]models.TableConstraint) error {
 	file := filepath.ToSlash(filepath.Join("Tables", fileComponent(table.SchemaName), fileComponent(table.Name)+".sql"))
-	if err := writeSQL(filepath.Join(directory, filepath.FromSlash(file)), CreateTableSQL(table, columns[table.OID], constraints[table.OID])); err != nil {
+	tableColumns := append([]models.Column(nil), columns[table.OID]...)
+	for i := range tableColumns {
+		if tableColumns[i].IdentityMode == "" && tableColumns[i].GeneratedMode == "" {
+			tableColumns[i].DefaultExpression = ""
+		}
+	}
+	if err := writeSQL(filepath.Join(directory, filepath.FromSlash(file)), CreateTableSQL(table, tableColumns, nil)); err != nil {
 		return err
 	}
-	*order = append(*order, models.RunOrderObject{File: file, Name: table.SchemaName + "." + table.Name, Order: len(*order) + 1})
-	for _, comment := range TableCommentsSQL(table, columns[table.OID]) {
+	*order = append(*order, schemaStep(file, table.SchemaName+"."+table.Name, "pg_class", table.OID, "pre_data"))
+	return writePostgreSQLTableExtras(directory, order, table, columns[table.OID], constraints[table.OID])
+}
+
+func writePostgreSQLTableExtras(directory string, order *models.RunOrder, table models.Table, columns []models.Column, constraints []models.TableConstraint) error {
+	for _, constraint := range constraints {
+		if constraint.Kind == "f" {
+			continue
+		}
+		constraintFile := filepath.ToSlash(filepath.Join("Constraints", fileComponent(table.SchemaName), fileComponent(table.Name), fileComponent(constraint.Name)+".sql"))
+		if err := writeSQL(filepath.Join(directory, filepath.FromSlash(constraintFile)), CreateForeignKeySQL(constraint)); err != nil {
+			return err
+		}
+		step := schemaStep(constraintFile, table.SchemaName+"."+table.Name+"."+constraint.Name, "pg_constraint", constraint.OID, preData)
+		step.Requires = append(step.Requires, address("pg_class", table.OID))
+		*order = append(*order, step)
+	}
+	for _, column := range columns {
+		if column.IdentityMode != "" || column.GeneratedMode != "" || (column.DefaultExpression == "" && column.ParentDefaultExpression == "") {
+			continue
+		}
+		defaultFile := filepath.ToSlash(filepath.Join("ColumnDefaults", fileComponent(table.SchemaName), fileComponent(table.Name), fileComponent(column.Name)+".sql"))
+		qualified := database.QuotePostgreSQLIdentifier(table.SchemaName) + "." + database.QuotePostgreSQLIdentifier(table.Name)
+		sql := "ALTER TABLE ONLY " + qualified + " ALTER COLUMN " + database.QuotePostgreSQLIdentifier(column.Name)
+		if column.DefaultExpression == "" {
+			sql += " DROP DEFAULT;"
+		} else {
+			sql += " SET DEFAULT " + column.DefaultExpression + ";"
+		}
+		if err := writeSQL(filepath.Join(directory, filepath.FromSlash(defaultFile)), sql); err != nil {
+			return err
+		}
+		step := dependentStep(defaultFile, table.SchemaName+"."+table.Name+"."+column.Name+" default", preData, address("pg_class", table.OID))
+		if column.DefaultOID != 0 {
+			step.Address = address("pg_attrdef", column.DefaultOID)
+		}
+		if column.ParentDefaultOID != 0 {
+			step.Requires = append(step.Requires, address("pg_attrdef", column.ParentDefaultOID))
+		}
+		*order = append(*order, step)
+	}
+	for _, comment := range TableCommentsSQL(table, columns) {
 		commentFile := filepath.ToSlash(filepath.Join("Comments", comment.FileName))
 		if err := writeSQL(filepath.Join(directory, filepath.FromSlash(commentFile)), comment.SQL); err != nil {
 			return err
 		}
-		*order = append(*order, models.RunOrderObject{File: commentFile, Name: comment.Name, Order: len(*order) + 1})
+		*order = append(*order, dependentStep(commentFile, comment.Name, preData, address("pg_class", table.OID)))
 	}
 	return nil
 }
@@ -583,187 +646,6 @@ func writeRoutinesWithProgress(directory string, order *models.RunOrder, routine
 	return writeWithProgress(prefix, noun, routines, func(routine models.Routine) string {
 		return routine.SchemaName + "." + routine.Name + "(" + routine.IdentityArguments + ")"
 	}, func(routine models.Routine) error { return appendRoutine(directory, order, routine) })
-}
-
-func orderRoutines(routines []models.Routine, dependencies []models.RoutineDependency) ([]models.Routine, []models.Routine, []models.Routine, error) {
-	routineByOID := make(map[uint32]models.Routine, len(routines))
-	dependencySet := make(map[uint32]map[uint32]struct{}, len(routines))
-	dependents := make(map[uint32][]uint32, len(routines))
-	phase := make(map[uint32]int, len(routines))
-	for _, routine := range routines {
-		routineByOID[routine.OID] = routine
-		dependencySet[routine.OID] = make(map[uint32]struct{})
-		if routine.HasTableDependencies || routine.IsTriggerFunction {
-			phase[routine.OID] = 1
-		}
-		if routine.HasViewDependencies {
-			phase[routine.OID] = 2
-		}
-	}
-	for _, dependency := range dependencies {
-		if _, exists := routineByOID[dependency.RoutineOID]; !exists {
-			continue
-		}
-		if _, exists := routineByOID[dependency.DependsOnOID]; !exists || dependency.RoutineOID == dependency.DependsOnOID {
-			continue
-		}
-		if _, exists := dependencySet[dependency.RoutineOID][dependency.DependsOnOID]; exists {
-			continue
-		}
-		dependencySet[dependency.RoutineOID][dependency.DependsOnOID] = struct{}{}
-		dependents[dependency.DependsOnOID] = append(dependents[dependency.DependsOnOID], dependency.RoutineOID)
-	}
-	ready := make([]models.Routine, 0)
-	for _, routine := range routines {
-		if len(dependencySet[routine.OID]) == 0 {
-			ready = append(ready, routine)
-		}
-	}
-	less := func(i, j int) bool {
-		if ready[i].SchemaName != ready[j].SchemaName {
-			return ready[i].SchemaName < ready[j].SchemaName
-		}
-		if ready[i].Name != ready[j].Name {
-			return ready[i].Name < ready[j].Name
-		}
-		return ready[i].IdentityArguments < ready[j].IdentityArguments
-	}
-	sort.Slice(ready, less)
-	ordered := make([]models.Routine, 0, len(routines))
-	for len(ready) > 0 {
-		current := ready[0]
-		ready = ready[1:]
-		ordered = append(ordered, current)
-		for _, dependentOID := range dependents[current.OID] {
-			if phase[current.OID] > phase[dependentOID] {
-				phase[dependentOID] = phase[current.OID]
-			}
-			delete(dependencySet[dependentOID], current.OID)
-			if len(dependencySet[dependentOID]) == 0 {
-				ready = append(ready, routineByOID[dependentOID])
-				sort.Slice(ready, less)
-			}
-		}
-	}
-	if len(ordered) != len(routines) {
-		return nil, nil, nil, fmt.Errorf("PostgreSQL routine dependency cycle detected")
-	}
-	preTable := make([]models.Routine, 0, len(ordered))
-	postTable := make([]models.Routine, 0)
-	postView := make([]models.Routine, 0)
-	for _, routine := range ordered {
-		if phase[routine.OID] == 2 {
-			postView = append(postView, routine)
-		} else if phase[routine.OID] == 1 {
-			postTable = append(postTable, routine)
-		} else {
-			preTable = append(preTable, routine)
-		}
-	}
-	return preTable, postTable, postView, nil
-}
-
-func orderViews(views []models.View, dependencies []models.ViewDependency) ([]models.View, error) {
-	viewByOID := make(map[uint32]models.View, len(views))
-	dependencySet := make(map[uint32]map[uint32]struct{}, len(views))
-	dependents := make(map[uint32][]uint32, len(views))
-	for _, view := range views {
-		viewByOID[view.OID] = view
-		dependencySet[view.OID] = make(map[uint32]struct{})
-	}
-	for _, dependency := range dependencies {
-		if _, exists := viewByOID[dependency.ViewOID]; !exists {
-			continue
-		}
-		if _, exists := viewByOID[dependency.DependsOnOID]; !exists || dependency.ViewOID == dependency.DependsOnOID {
-			continue
-		}
-		if _, exists := dependencySet[dependency.ViewOID][dependency.DependsOnOID]; exists {
-			continue
-		}
-		dependencySet[dependency.ViewOID][dependency.DependsOnOID] = struct{}{}
-		dependents[dependency.DependsOnOID] = append(dependents[dependency.DependsOnOID], dependency.ViewOID)
-	}
-	ready := make([]models.View, 0)
-	for _, view := range views {
-		if len(dependencySet[view.OID]) == 0 {
-			ready = append(ready, view)
-		}
-	}
-	less := func(i, j int) bool {
-		if ready[i].SchemaName != ready[j].SchemaName {
-			return ready[i].SchemaName < ready[j].SchemaName
-		}
-		return ready[i].Name < ready[j].Name
-	}
-	sort.Slice(ready, less)
-	ordered := make([]models.View, 0, len(views))
-	for len(ready) > 0 {
-		current := ready[0]
-		ready = ready[1:]
-		ordered = append(ordered, current)
-		for _, dependentOID := range dependents[current.OID] {
-			delete(dependencySet[dependentOID], current.OID)
-			if len(dependencySet[dependentOID]) == 0 {
-				ready = append(ready, viewByOID[dependentOID])
-				sort.Slice(ready, less)
-			}
-		}
-	}
-	if len(ordered) != len(views) {
-		return nil, fmt.Errorf("PostgreSQL view dependency cycle detected")
-	}
-	return ordered, nil
-}
-
-func orderTypes(types []models.Type, dependencies []models.TypeDependency) ([]models.Type, error) {
-	typeByOID := make(map[uint32]models.Type, len(types))
-	dependencySet := make(map[uint32]map[uint32]struct{}, len(types))
-	dependents := make(map[uint32][]uint32, len(types))
-	for _, typ := range types {
-		typeByOID[typ.OID] = typ
-		dependencySet[typ.OID] = make(map[uint32]struct{})
-	}
-	for _, dependency := range dependencies {
-		if _, exists := typeByOID[dependency.TypeOID]; !exists {
-			continue
-		}
-		if _, exists := typeByOID[dependency.DependsOnOID]; !exists || dependency.TypeOID == dependency.DependsOnOID {
-			continue
-		}
-		dependencySet[dependency.TypeOID][dependency.DependsOnOID] = struct{}{}
-		dependents[dependency.DependsOnOID] = append(dependents[dependency.DependsOnOID], dependency.TypeOID)
-	}
-	ready := make([]models.Type, 0)
-	for _, typ := range types {
-		if len(dependencySet[typ.OID]) == 0 {
-			ready = append(ready, typ)
-		}
-	}
-	less := func(i, j int) bool {
-		if ready[i].SchemaName != ready[j].SchemaName {
-			return ready[i].SchemaName < ready[j].SchemaName
-		}
-		return ready[i].Name < ready[j].Name
-	}
-	sort.Slice(ready, less)
-	ordered := make([]models.Type, 0, len(types))
-	for len(ready) > 0 {
-		current := ready[0]
-		ready = ready[1:]
-		ordered = append(ordered, current)
-		for _, dependentOID := range dependents[current.OID] {
-			delete(dependencySet[dependentOID], current.OID)
-			if len(dependencySet[dependentOID]) == 0 {
-				ready = append(ready, typeByOID[dependentOID])
-				sort.Slice(ready, less)
-			}
-		}
-	}
-	if len(ordered) != len(types) {
-		return nil, fmt.Errorf("PostgreSQL type dependency cycle detected")
-	}
-	return ordered, nil
 }
 
 func fileComponent(value string) string {

@@ -89,6 +89,9 @@ func CreateTableSQL(table models.Table, columns []models.Column, constraints []m
 		if column.IdentityMode != "" {
 			definition += " GENERATED " + column.IdentityMode + " AS IDENTITY"
 			options := make([]string, 0, 6)
+			if column.IdentitySequenceName != "" {
+				options = append(options, "SEQUENCE NAME "+database.QuotePostgreSQLIdentifier(column.IdentitySequenceSchema)+"."+database.QuotePostgreSQLIdentifier(column.IdentitySequenceName))
+			}
 			if column.IdentityStart != "" {
 				options = append(options, "START WITH "+column.IdentityStart)
 			}
@@ -147,7 +150,11 @@ func CreatePartitionSQL(partition models.Partition) string {
 	if bound != "DEFAULT" && !strings.HasPrefix(bound, "FOR VALUES") {
 		bound = "FOR VALUES " + bound
 	}
-	return "CREATE TABLE " + name + " PARTITION OF " + parent + " " + bound + ";"
+	statement := "CREATE TABLE " + name + " PARTITION OF " + parent + " " + bound
+	if partition.PartitionKey != "" {
+		statement += " PARTITION BY " + partition.PartitionKey
+	}
+	return statement + ";"
 }
 
 func CreateForeignTableSQL(table models.ForeignTable) string {
@@ -226,17 +233,14 @@ func CreateViewSQL(view models.View) string {
 		if view.Tablespace != "" {
 			definition += " TABLESPACE " + database.QuotePostgreSQLIdentifier(view.Tablespace)
 		}
-		definition += " AS\n" + strings.TrimSpace(view.Definition)
-		if view.IsPopulated {
-			return definition + "\nWITH DATA;"
-		}
+		definition += " AS\n" + strings.TrimSuffix(strings.TrimSpace(view.Definition), ";")
 		return definition + "\nWITH NO DATA;"
 	}
 	definition := "CREATE OR REPLACE VIEW " + qualifiedName + columnList
 	if view.Options != "" {
 		definition += " WITH (" + view.Options + ")"
 	}
-	return definition + " AS\n" + strings.TrimSpace(view.Definition) + ";"
+	return definition + " AS\n" + strings.TrimSuffix(strings.TrimSpace(view.Definition), ";") + ";"
 }
 
 func CreateTriggerSQL(trigger models.Trigger) string {

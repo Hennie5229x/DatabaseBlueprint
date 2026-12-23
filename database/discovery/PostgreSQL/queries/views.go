@@ -38,24 +38,3 @@ func Views(db *gorm.DB) ([]models.View, error) {
 	`).Scan(&views).Error
 	return views, err
 }
-
-func ViewDependencies(db *gorm.DB) ([]models.ViewDependency, error) {
-	var dependencies []models.ViewDependency
-	err := db.Raw(`
-		SELECT rewrite.ev_class AS view_oid,
-		       dep.refobjid AS depends_on_oid
-		FROM pg_rewrite AS rewrite
-		JOIN pg_depend AS dep ON dep.classid = 'pg_rewrite'::regclass AND dep.objid = rewrite.oid
-		JOIN pg_class AS source_view ON source_view.oid = rewrite.ev_class
-		JOIN pg_class AS referenced ON referenced.oid = dep.refobjid
-		JOIN pg_namespace AS source_ns ON source_ns.oid = source_view.relnamespace
-		WHERE rewrite.rulename = '_RETURN'
-		  AND dep.refclassid = 'pg_class'::regclass
-		  AND source_view.relkind IN ('v', 'm')
-		  AND referenced.relkind IN ('v', 'm')
-		  AND source_ns.nspname <> 'information_schema'
-		  AND source_ns.nspname !~ '^pg_'
-		ORDER BY rewrite.ev_class, dep.refobjid
-	`).Scan(&dependencies).Error
-	return dependencies, err
-}
